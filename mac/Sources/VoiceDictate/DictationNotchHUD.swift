@@ -1,24 +1,26 @@
 import AppKit
 import QuartzCore
 
-/// Ethereal Dynamic-Island-style floating indicator tucked cleanly onto the LEFT ear of the
-/// MacBook Pro notch (or top-center-left on external displays).
+/// Ethereal Neondock-matched ASCII/Braille indicator tucked cleanly onto the LEFT ear of the
+/// MacBook Pro notch (visible across full-screen Spaces even when the menu bar is hidden).
 ///
-/// Built with pure AppKit + GPU QuartzCore layers (zero SwiftUI / AutoLayout constraints) so it
-/// renders at 120fps with ~0% CPU and can never trigger SwiftUI graph/constraint crashes across
-/// macOS full-screen Spaces.
+/// Performance guarantees:
+/// - Pure AppKit + static QuartzCore layers (zero SwiftUI / AutoLayout, zero blur/shadow passes).
+/// - Zero idle animations -> 0% CPU and zero interference with 120Hz Space-flicking.
+/// - Only updates a crisp 8 Hz Braille glyph while actively speaking; uses `bounds` + `position`
+///   (never `.frame` on transformed layers) so toggling F5 rapidly never clips or drifts.
 @MainActor
 final class DictationNotchHUD {
     private var panel: NSPanel?
-    private var wingView: LeftWingLayerView?
+    private var wingView: LeftAsciiWingView?
     private var screenObserver: NSObjectProtocol?
 
     private var isVisible = false
     private var isSpeaking = false
     private var isRejected = false
+    private var hideGeneration = 0
 
-    private static let panelWidth: CGFloat = 138
-    private static let extraGlowHeight: CGFloat = 10
+    private static let panelWidth: CGFloat = 114
 
     init() {
         screenObserver = NotificationCenter.default.addObserver(
@@ -45,6 +47,7 @@ final class DictationNotchHUD {
     }
 
     func hideImmediately() {
+        hideGeneration &+= 1
         isVisible = false
         wingView?.setVisible(false, animated: false)
         panel?.orderOut(nil)
@@ -55,6 +58,7 @@ final class DictationNotchHUD {
         isRejected = rejected
 
         if visible {
+            hideGeneration &+= 1
             ensurePanel()
             reposition()
             wingView?.updateState(speaking: speaking, rejected: rejected)
@@ -65,9 +69,11 @@ final class DictationNotchHUD {
             }
         } else if isVisible {
             isVisible = false
+            hideGeneration &+= 1
+            let gen = hideGeneration
             wingView?.setVisible(false, animated: true)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-                guard let self, !self.isVisible else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
+                guard let self, !self.isVisible, self.hideGeneration == gen else { return }
                 self.panel?.orderOut(nil)
             }
         }
@@ -75,9 +81,9 @@ final class DictationNotchHUD {
 
     private func ensurePanel() {
         guard panel == nil else { return }
-        let frame = NSRect(x: 0, y: 0, width: Self.panelWidth, height: 42)
-        let p = NonActivatingHUDPanel(contentRect: frame)
-        let view = LeftWingLayerView(frame: NSRect(origin: .zero, size: frame.size))
+        let frame = NSRect(x: 0, y: 0, width: Self.panelWidth, height: 32)
+        let p = EtherealDictationPanel(contentRect: frame)
+        let view = LeftAsciiWingView(frame: NSRect(origin: .zero, size: frame.size))
         p.contentView = view
         panel = p
         wingView = view
@@ -102,26 +108,28 @@ final class DictationNotchHUD {
         let notchH: CGFloat
         let xPos: CGFloat
         if hasNotch, let leftArea = screen.auxiliaryTopLeftArea {
-            notchH = max(28, min(40, screen.safeAreaInsets.top))
-            xPos = leftArea.maxX - Self.panelWidth + 6
+            notchH = max(28, min(38, screen.safeAreaInsets.top))
+            // Flush against the left edge of the physical notch (exact fit, zero overflow)
+            xPos = leftArea.maxX - Self.panelWidth + 4
         } else {
-            notchH = 28
-            xPos = sFrame.midX - Self.panelWidth - 18
+            notchH = 26
+            xPos = sFrame.midX - Self.panelWidth - 16
         }
 
-        let totalH = notchH + Self.extraGlowHeight
-        let yPos = sFrame.maxY - totalH
-        let targetFrame = NSRect(x: xPos, y: yPos, width: Self.panelWidth, height: totalH)
+        let targetFrame = NSRect(x: xPos, y: sFrame.maxY - notchH, width: Self.panelWidth, height: notchH)
         if panel.frame != targetFrame {
             panel.setFrame(targetFrame, display: false)
         }
-        wingView.frame = NSRect(origin: .zero, size: targetFrame.size)
-        wingView.layoutWing(notchHeight: notchH)
+        let localBounds = NSRect(origin: .zero, size: targetFrame.size)
+        if wingView.frame != localBounds {
+            wingView.frame = localBounds
+        }
+        wingView.layoutWing(size: targetFrame.size)
     }
 }
 
 @MainActor
-private final class NonActivatingHUDPanel: NSPanel {
+private final class EtherealDictationPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 
@@ -133,7 +141,7 @@ private final class NonActivatingHUDPanel: NSPanel {
             defer: false
         )
         level = .screenSaver
-        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         isOpaque = false
         backgroundColor = .clear
         hasShadow = false
@@ -146,113 +154,102 @@ private final class NonActivatingHUDPanel: NSPanel {
 }
 
 @MainActor
-private final class LeftWingLayerView: NSView {
+private final class LeftAsciiWingView: NSView {
     private let container = CALayer()
     private let bgLayer = CAShapeLayer()
-    private let auraLayer = CAGradientLayer()
-    private let auraMask = CAShapeLayer()
     private let rimLayer = CAShapeLayer()
-    private let orbHalo = CALayer()
-    private let orbCore = CALayer()
-    private let labelLayer = CATextLayer()
-    private var barLayers: [CALayer] = []
+    private let glyphLayer = CATextLayer()
+    private let textLayer = CATextLayer()
+    private let waveLayer = CATextLayer()
 
-    private var notchHeight: CGFloat = 32
     private var currentSpeaking = false
     private var currentRejected = false
     private var visibleState = false
+    private var cadenceTimer: Timer?
+    private var cadenceTick = 0
+
+    // Neondock Ethereal palette (#0b090d obsidian, #b6b1c4 alabaster, #e06c75 rose-ink, #7e7a8c muted)
+    private static let obsidian = NSColor(srgbRed: 11/255, green: 9/255, blue: 13/255, alpha: 1.0)
+    private static let hairline = NSColor(srgbRed: 46/255, green: 42/255, blue: 58/255, alpha: 0.90)
+    private static let textInk = NSColor(srgbRed: 214/255, green: 210/255, blue: 226/255, alpha: 0.94)
+    private static let mutedInk = NSColor(srgbRed: 126/255, green: 122/255, blue: 140/255, alpha: 0.90)
+    private static let roseInk = NSColor(srgbRed: 224/255, green: 108/255, blue: 117/255, alpha: 1.0)
+    private static let amberInk = NSColor(srgbRed: 217/255, green: 164/255, blue: 91/255, alpha: 1.0)
+
+    private static let speakFrames = ["⣀⣤⣀", "⣤⣶⣤", "⣶⣿⣶", "⣤⣿⣤", "⣀⣶⣀", "⣤⣀⣤"]
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
         layer?.backgroundColor = NSColor.clear.cgColor
-        layer?.masksToBounds = false
+        layer?.masksToBounds = true
         setupLayers()
     }
 
     required init?(coder: NSCoder) { nil }
 
+    deinit {
+        cadenceTimer?.invalidate()
+    }
+
     private func setupLayers() {
         guard let root = layer else { return }
         let scale = NSScreen.main?.backingScaleFactor ?? 2.0
+        let monoFont = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .medium)
+        let glyphFont = NSFont.monospacedSystemFont(ofSize: 11.0, weight: .regular)
 
         container.opacity = 0
         container.masksToBounds = false
         root.addSublayer(container)
 
-        // Deep obsidian notch body (#0b090d) matching Neondock's physical notch
-        bgLayer.fillColor = NSColor(srgbRed: 11/255, green: 9/255, blue: 13/255, alpha: 0.94).cgColor
+        bgLayer.fillColor = Self.obsidian.cgColor
         container.addSublayer(bgLayer)
 
-        // Ethereal radial/horizontal glow sheen from left edge
-        auraLayer.startPoint = CGPoint(x: 0.0, y: 0.5)
-        auraLayer.endPoint = CGPoint(x: 0.85, y: 0.5)
-        auraLayer.mask = auraMask
-        container.addSublayer(auraLayer)
-
-        // Whisper-thin luminous hairline rim
         rimLayer.fillColor = nil
-        rimLayer.lineWidth = 0.85
+        rimLayer.lineWidth = 0.75
+        rimLayer.strokeColor = Self.hairline.cgColor
         container.addSublayer(rimLayer)
 
-        // Luminous breathing orb + halo
-        orbHalo.cornerRadius = 7
-        container.addSublayer(orbHalo)
-
-        orbCore.cornerRadius = 3.25
-        orbCore.shadowOffset = .zero
-        orbCore.shadowOpacity = 0.95
-        orbCore.shadowRadius = 4.5
-        container.addSublayer(orbCore)
-
-        // Crisp rounded tracking label
-        labelLayer.contentsScale = scale
-        labelLayer.font = NSFont.systemFont(ofSize: 10, weight: .semibold)
-        labelLayer.fontSize = 10
-        labelLayer.foregroundColor = NSColor.white.withAlphaComponent(0.92).cgColor
-        labelLayer.alignmentMode = .left
-        labelLayer.truncationMode = .none
-        labelLayer.string = "DICTATE"
-        container.addSublayer(labelLayer)
-
-        // 3 silky ethereal bars
-        for _ in 0..<3 {
-            let bar = CALayer()
-            bar.cornerRadius = 1.2
-            bar.anchorPoint = CGPoint(x: 0.5, y: 0.5)
-            container.addSublayer(bar)
-            barLayers.append(bar)
+        for tl in [glyphLayer, textLayer, waveLayer] {
+            tl.contentsScale = scale
+            tl.truncationMode = .none
+            container.addSublayer(tl)
         }
 
-        applyColors(speaking: false, rejected: false)
+        glyphLayer.font = glyphFont
+        glyphLayer.fontSize = 11.0
+        glyphLayer.alignmentMode = .center
+
+        textLayer.font = monoFont
+        textLayer.fontSize = 10.5
+        textLayer.alignmentMode = .left
+
+        waveLayer.font = monoFont
+        waveLayer.fontSize = 10.0
+        waveLayer.alignmentMode = .right
+
+        applyAppearance()
     }
 
-    func layoutWing(notchHeight h: CGFloat) {
-        self.notchHeight = h
+    /// Always uses `bounds` + `position` (NEVER `.frame`) so animations/transforms can never drift.
+    func layoutWing(size: CGSize) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
 
-        let w = bounds.width
-        let wingRect = CGRect(x: 8, y: bounds.height - h, width: w - 8, height: h)
-        container.frame = bounds
+        let w = size.width
+        let h = size.height
+        container.bounds = CGRect(x: 0, y: 0, width: w, height: h)
+        container.position = CGPoint(x: w * 0.5, y: h * 0.5)
 
-        let path = Self.leftWingPath(in: wingRect, radius: 12)
+        let wingRect = CGRect(x: 0.5, y: 0.5, width: w - 0.5, height: h - 0.5)
+        let path = Self.leftWingPath(in: wingRect, radius: 10)
         bgLayer.path = path
-        auraLayer.frame = wingRect
-        auraMask.path = Self.leftWingPath(in: CGRect(origin: .zero, size: wingRect.size), radius: 12)
         rimLayer.path = path
 
-        let cy = wingRect.midY
-        orbHalo.frame = CGRect(x: wingRect.minX + 10, y: cy - 7, width: 14, height: 14)
-        orbCore.frame = CGRect(x: wingRect.minX + 13.75, y: cy - 3.25, width: 6.5, height: 6.5)
-
-        labelLayer.frame = CGRect(x: wingRect.minX + 28, y: cy - 6.5, width: 58, height: 13)
-
-        let barsStartX = wingRect.minX + 91
-        for (i, bar) in barLayers.enumerated() {
-            bar.bounds = CGRect(x: 0, y: 0, width: 2.3, height: 11)
-            bar.position = CGPoint(x: barsStartX + CGFloat(i) * 4.8, y: cy)
-        }
+        let cy = h * 0.5
+        glyphLayer.frame = CGRect(x: 8, y: cy - 7.5, width: 14, height: 15)
+        textLayer.frame = CGRect(x: 24, y: cy - 7.0, width: 40, height: 14)
+        waveLayer.frame = CGRect(x: w - 44, y: cy - 7.0, width: 34, height: 14)
 
         CATransaction.commit()
     }
@@ -261,90 +258,80 @@ private final class LeftWingLayerView: NSView {
         let changed = (speaking != currentSpeaking || rejected != currentRejected)
         currentSpeaking = speaking
         currentRejected = rejected
-        if changed || visibleState {
-            applyColors(speaking: speaking, rejected: rejected)
-            updateAnimations(active: visibleState, speaking: speaking)
+        if changed {
+            applyAppearance()
+            syncCadenceTimer()
         }
     }
 
     func setVisible(_ show: Bool, animated: Bool) {
         visibleState = show
         CATransaction.begin()
-        CATransaction.setAnimationDuration(animated ? (show ? 0.28 : 0.20) : 0.0)
+        CATransaction.setAnimationDuration(animated ? (show ? 0.18 : 0.14) : 0.0)
         CATransaction.setAnimationTimingFunction(
             CAMediaTimingFunction(name: show ? .easeOut : .easeIn)
         )
         container.opacity = show ? 1.0 : 0.0
         container.transform = show
             ? CATransform3DIdentity
-            : CATransform3DMakeTranslation(30, 0, 0)
+            : CATransform3DMakeTranslation(14, 0, 0)
         CATransaction.commit()
-        updateAnimations(active: show, speaking: currentSpeaking)
+        syncCadenceTimer()
     }
 
-    private func applyColors(speaking: Bool, rejected: Bool) {
-        let accent: NSColor
-        if rejected {
-            accent = NSColor(srgbRed: 1.0, green: 0.72, blue: 0.28, alpha: 1.0)
-        } else if speaking {
-            accent = NSColor(srgbRed: 1.0, green: 0.36, blue: 0.52, alpha: 1.0)
-        } else {
-            accent = NSColor(srgbRed: 0.96, green: 0.44, blue: 0.56, alpha: 1.0)
-        }
-
+    private func applyAppearance() {
         CATransaction.begin()
-        CATransaction.setAnimationDuration(0.18)
-        auraLayer.colors = [
-            accent.withAlphaComponent(speaking ? 0.28 : 0.14).cgColor,
-            NSColor.clear.cgColor,
-        ]
-        rimLayer.strokeColor = accent.withAlphaComponent(speaking ? 0.62 : 0.34).cgColor
-        orbHalo.backgroundColor = accent.withAlphaComponent(speaking ? 0.36 : 0.22).cgColor
-        orbCore.backgroundColor = accent.cgColor
-        orbCore.shadowColor = accent.cgColor
-        labelLayer.string = rejected ? "LOCKED" : "DICTATE"
-        for bar in barLayers {
-            bar.backgroundColor = accent.withAlphaComponent(speaking ? 0.95 : 0.65).cgColor
+        CATransaction.setDisableActions(true)
+        if currentRejected {
+            glyphLayer.string = "×"
+            glyphLayer.foregroundColor = Self.amberInk.cgColor
+            textLayer.string = "lock"
+            textLayer.foregroundColor = Self.amberInk.cgColor
+            waveLayer.string = "···"
+            waveLayer.foregroundColor = Self.mutedInk.cgColor
+            rimLayer.strokeColor = Self.amberInk.withAlphaComponent(0.35).cgColor
+        } else if currentSpeaking {
+            glyphLayer.string = "✦"
+            glyphLayer.foregroundColor = Self.roseInk.cgColor
+            textLayer.string = "mic"
+            textLayer.foregroundColor = Self.textInk.cgColor
+            waveLayer.string = Self.speakFrames[cadenceTick % Self.speakFrames.count]
+            waveLayer.foregroundColor = Self.roseInk.cgColor
+            rimLayer.strokeColor = Self.roseInk.withAlphaComponent(0.38).cgColor
+        } else {
+            glyphLayer.string = "·"
+            glyphLayer.foregroundColor = Self.roseInk.cgColor
+            textLayer.string = "mic"
+            textLayer.foregroundColor = Self.mutedInk.cgColor
+            waveLayer.string = "⣀⣀⣀"
+            waveLayer.foregroundColor = Self.mutedInk.withAlphaComponent(0.65).cgColor
+            rimLayer.strokeColor = Self.hairline.cgColor
         }
         CATransaction.commit()
     }
 
-    private func updateAnimations(active: Bool, speaking: Bool) {
-        if !active {
-            orbHalo.removeAllAnimations()
-            for bar in barLayers { bar.removeAllAnimations() }
-            return
-        }
-
-        // Ethereal breathing halo
-        let pulse = CABasicAnimation(keyPath: "transform.scale")
-        pulse.fromValue = 0.85
-        pulse.toValue = speaking ? 1.35 : 1.15
-        pulse.duration = speaking ? 0.55 : 1.5
-        pulse.autoreverses = true
-        pulse.repeatCount = .infinity
-        pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-        orbHalo.add(pulse, forKey: "breathe")
-
-        // 3 staggered ethereal waveform bars
-        let durations: [CFTimeInterval] = speaking ? [0.32, 0.26, 0.38] : [1.1, 0.9, 1.3]
-        let minScales: [CGFloat] = speaking ? [0.35, 0.45, 0.30] : [0.25, 0.35, 0.22]
-        let maxScales: [CGFloat] = speaking ? [1.05, 1.15, 0.95] : [0.48, 0.60, 0.44]
-
-        for (i, bar) in barLayers.enumerated() {
-            let anim = CABasicAnimation(keyPath: "transform.scale.y")
-            anim.fromValue = minScales[i]
-            anim.toValue = maxScales[i]
-            anim.duration = durations[i]
-            anim.beginTime = CACurrentMediaTime() + Double(i) * 0.09
-            anim.autoreverses = true
-            anim.repeatCount = .infinity
-            anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            bar.add(anim, forKey: "wave")
+    /// Runs a lightweight 8 Hz Braille step ONLY while actively speaking; zero timers when idle!
+    private func syncCadenceTimer() {
+        let shouldAnimate = visibleState && currentSpeaking && !currentRejected
+        if shouldAnimate {
+            guard cadenceTimer == nil else { return }
+            cadenceTimer = Timer.scheduledTimer(withTimeInterval: 0.125, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.cadenceTick &+= 1
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    self.waveLayer.string = Self.speakFrames[self.cadenceTick % Self.speakFrames.count]
+                    CATransaction.commit()
+                }
+            }
+        } else {
+            cadenceTimer?.invalidate()
+            cadenceTimer = nil
         }
     }
 
-    /// AppKit non-flipped coordinates (y=0 bottom, y=maxY top): flat top & right edge, rounded bottom-left.
+    /// Flat top & right edge (merging into the black physical notch), crisp rounded bottom-left.
     private static func leftWingPath(in r: CGRect, radius: CGFloat) -> CGPath {
         let cr = min(radius, r.height * 0.5, r.width * 0.5)
         let p = CGMutablePath()

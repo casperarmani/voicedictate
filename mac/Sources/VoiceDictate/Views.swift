@@ -239,6 +239,7 @@ struct SettingsView: View {
     @AppStorage(K.voiceLockThreshold) private var voiceLockThreshold = Double(d.voiceLockThreshold)
     @AppStorage(K.duckMusic) private var duckMusic = d.duckMusic
     @AppStorage(K.duckPercent) private var duckPercent = d.duckPercent
+    @AppStorage(K.showNotchIndicator) private var showNotchIndicator = d.showNotchIndicator
 
     var body: some View {
         Form {
@@ -303,6 +304,7 @@ struct SettingsView: View {
                 Toggle("OpenAI noise reduction (can drop \"s\" sounds on short words)", isOn: Binding(
                     get: { noiseReduction != "off" }, set: { noiseReduction = $0 ? "auto" : "off" }))
             }
+            Toggle("Show floating notch indicator (visible in full-screen)", isOn: $showNotchIndicator)
             Toggle("Paste automatically", isOn: $autoPaste)
             Toggle("Restore my clipboard after pasting", isOn: $restoreClipboard)
             Toggle("Say \"send\" on its own to press Enter", isOn: $sendCommand)

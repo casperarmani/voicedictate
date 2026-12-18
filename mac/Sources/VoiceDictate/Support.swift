@@ -128,6 +128,7 @@ struct DictationSettings: Equatable {
     var voiceLockThreshold: Float = 0.48 // cosine similarity threshold (0.35..0.65)
     var duckMusic = true              // smoothly lower Spotify / Apple Music / Chrome while speaking
     var duckPercent = 56              // matches Mac Jarvis perceptual slider (56%)
+    var showNotchIndicator = true     // ethereal floating left-notch wing across full-screen Spaces
 
     static let models = ["gpt-live-transcribe", "gpt-transcribe", "gpt-4o-mini-transcribe"]
     static let delays = ["minimal", "low", "medium", "high", "xhigh"]
@@ -141,6 +142,7 @@ struct DictationSettings: Equatable {
         static let preferBuiltInMic = "preferBuiltInMic", noiseReduction = "noiseReduction"
         static let voiceLock = "voiceLock", voiceLockThreshold = "voiceLockThreshold"
         static let duckMusic = "duckMusic", duckPercent = "duckPercent"
+        static let showNotchIndicator = "showNotchIndicator"
     }
 
     static func load(_ d: UserDefaults = .standard) -> DictationSettings {
@@ -163,6 +165,7 @@ struct DictationSettings: Equatable {
         if d.object(forKey: Key.voiceLockThreshold) != nil { s.voiceLockThreshold = d.float(forKey: Key.voiceLockThreshold) }
         if d.object(forKey: Key.duckMusic) != nil { s.duckMusic = d.bool(forKey: Key.duckMusic) }
         if d.object(forKey: Key.duckPercent) != nil { s.duckPercent = d.integer(forKey: Key.duckPercent) }
+        if d.object(forKey: Key.showNotchIndicator) != nil { s.showNotchIndicator = d.bool(forKey: Key.showNotchIndicator) }
         s.vadThreshold = min(max(s.vadThreshold, 0.1), 0.95)
         s.voiceLockThreshold = min(max(s.voiceLockThreshold, 0.30), 0.70)
         s.silenceMs = min(max(s.silenceMs, 100), 3000)

@@ -41,6 +41,7 @@ final class AppState: ObservableObject {
     private let paster = Paster()
     private let micKey = MicKeyMonitor()
     private let ducker = MusicDucker()
+    private let notchHUD = DictationNotchHUD()
     private var duckRestoreWork: DispatchWorkItem?
     private var verifiedSpeaking = false
     private var settings = DictationSettings.load()
@@ -70,19 +71,25 @@ final class AppState: ObservableObject {
         engine.onStatus = { [weak self] s in self?.status = s }
         engine.onSpeaking = { [weak self] isSpeaking in
             self?.speaking = isSpeaking
+            self?.syncNotchHUD()
         }
         engine.onVerifiedSpeaking = { [weak self] isVerifiedSpeaking in
             guard let self else { return }
             self.verifiedSpeaking = isVerifiedSpeaking
             self.handleSpeakingForDucking(isVerifiedSpeaking)
+            self.syncNotchHUD()
         }
         engine.onTranscript = { [weak self] text, latency in self?.deliver(text, latency) }
         engine.onSpeakerRejected = { [weak self] _, _ in
             guard let self else { return }
             let stamp = Date()
             self.lastRejectedAt = stamp
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
-                if self?.lastRejectedAt == stamp { self?.lastRejectedAt = nil }
+            self.syncNotchHUD()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                if self?.lastRejectedAt == stamp {
+                    self?.lastRejectedAt = nil
+                    self?.syncNotchHUD()
+                }
             }
         }
         engine.onEnrollProgress = { [weak self] collected, target, done in
@@ -114,6 +121,7 @@ final class AppState: ObservableObject {
             forName: NSApplication.willTerminateNotification, object: nil, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
+                self?.notchHUD.hideImmediately()
                 self?.ducker.restoreSync()
             }
         }
@@ -146,6 +154,7 @@ final class AppState: ObservableObject {
             micGranted = true
             wantsListening = true
             engine.start()
+            syncNotchHUD()
             NSSound(named: "Pop")?.play()
         case .notDetermined:
             AVCaptureDevice.requestAccess(for: .audio) { granted in
@@ -167,7 +176,14 @@ final class AppState: ObservableObject {
         duckRestoreWork = nil
         engine?.stop()
         ducker.restore()
+        syncNotchHUD()
         NSSound(named: "Pop")?.play()
+    }
+
+    private func syncNotchHUD() {
+        let show = settings.showNotchIndicator && wantsListening
+        let rejected = lastRejectedAt != nil
+        notchHUD.update(visible: show, speaking: verifiedSpeaking || (speaking && !settings.voiceLock), rejected: rejected)
     }
 
     func toggleVoiceEnrollment() {
@@ -282,6 +298,7 @@ final class AppState: ObservableObject {
         engine?.speaker.getStatus { [weak self] st in
             self?.applyVoiceLockStatus(st)
         }
+        syncNotchHUD()
     }
 
     private func refreshPermissions() {

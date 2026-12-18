@@ -13,14 +13,15 @@ final class MusicDucker: @unchecked Sendable {
         let duckedVol: Int
     }
 
-    private let queue = DispatchQueue(label: "vd.music-ducker", qos: .utility)
+    private let queue = DispatchQueue(label: "vd.music-ducker", qos: .userInitiated)
+    private let chromeQueue = DispatchQueue(label: "vd.music-ducker.chrome", qos: .utility)
     private var enabled = true
     private var duckRatio = 0.56        // matches Mac Jarvis perceptual slider (56%)
     private let minVolume = 26          // warm & audible floor matching Mac Jarvis
-    private let duckSteps = 8
-    private let duckStepDelaySec = 0.024
-    private let restoreSteps = 10
-    private let restoreStepDelaySec = 0.036
+    private let duckSteps = 6
+    private let duckStepDelaySec = 0.020
+    private let restoreSteps = 8
+    private let restoreStepDelaySec = 0.030
     private let overrideTolerance = 5
 
     private var ducked = false
@@ -66,32 +67,50 @@ final class MusicDucker: @unchecked Sendable {
     // MARK: - AppleScript execution (serialized on `queue`)
 
     private func duckLocked() {
-        let script = Self.buildDuckScript(
+        // Duck Spotify & Apple Music FIRST with zero Chrome tab-iteration latency (~150 ms)
+        let appScript = Self.buildDuckScript(
             duckRatio: duckRatio,
             minVolume: minVolume,
             steps: duckSteps,
-            stepDelaySec: duckStepDelaySec
+            stepDelaySec: duckStepDelaySec,
+            includeChrome: false
         )
-        let out = Self.runOsascript(script)
+        // Duck Chrome media tabs (YouTube / YouTube Music / SoundCloud) concurrently so
+        // having many Chrome tabs never delays Spotify's volume glide!
+        let ratioCopy = duckRatio
+        let minCopy = minVolume
+        let stepsCopy = duckSteps
+        let delayCopy = duckStepDelaySec
+        chromeQueue.async { [weak self] in
+            let chromeScript = Self.buildChromeOnlyDuckScript(
+                duckRatio: ratioCopy,
+                minVolume: minCopy,
+                steps: stepsCopy,
+                stepDelaySec: delayCopy
+            )
+            let cOut = Self.runOsascript(chromeScript)
+            if cOut.contains("Chrome:"), !cOut.contains("js_disabled") {
+                self?.queue.async {
+                    guard let self, self.ducked else { return }
+                    self.duckedChrome = true
+                    Log.info("[Duck] Lowered Chrome")
+                }
+            }
+        }
+
+        let out = Self.runOsascript(appScript)
         var apps: [DuckedApp] = []
-        var chrome = false
         for rawLine in out.split(whereSeparator: \.isNewline) {
             let parts = rawLine.split(separator: ":").map(String.init)
-            guard parts.count >= 2 else { continue }
-            if parts[0] == "Chrome" {
-                if parts[1] != "js_disabled", (Int(parts[1]) ?? 0) > 0 {
-                    chrome = true
-                }
-            } else if parts.count >= 3,
-                      let orig = Int(parts[1]),
-                      let target = Int(parts[2]) {
+            if parts.count >= 3,
+               let orig = Int(parts[1]),
+               let target = Int(parts[2]) {
                 apps.append(DuckedApp(app: parts[0], originalVol: orig, duckedVol: target))
             }
         }
         duckedApps = apps
-        duckedChrome = chrome
-        if !apps.isEmpty || chrome {
-            let names = apps.map { "\($0.app) \($0.originalVol)→\($0.duckedVol)" } + (chrome ? ["Chrome"] : [])
+        if !apps.isEmpty {
+            let names = apps.map { "\($0.app) \($0.originalVol)→\($0.duckedVol)" }
             Log.info("[Duck] Lowered \(names.joined(separator: ", "))")
         }
     }
@@ -103,17 +122,28 @@ final class MusicDucker: @unchecked Sendable {
         duckedApps = []
         duckedChrome = false
         guard !apps.isEmpty || chrome else { return }
-        let script = Self.buildRestoreScript(
-            apps: apps,
-            restoreChrome: chrome,
-            steps: restoreSteps,
-            stepDelaySec: restoreStepDelaySec,
-            tolerance: overrideTolerance
-        )
-        let out = Self.runOsascript(script)
-        if !out.isEmpty {
-            let summary = out.split(whereSeparator: \.isNewline).joined(separator: ", ")
-            Log.info("[Duck] Restore: \(summary)")
+        if chrome {
+            let stepsCopy = restoreSteps
+            let delayCopy = restoreStepDelaySec
+            chromeQueue.async {
+                let cScript = Self.buildChromeOnlyRestoreScript(steps: stepsCopy, stepDelaySec: delayCopy)
+                let cOut = Self.runOsascript(cScript)
+                if !cOut.isEmpty { Log.info("[Duck] Restore: Chrome:restored") }
+            }
+        }
+        if !apps.isEmpty {
+            let script = Self.buildRestoreScript(
+                apps: apps,
+                restoreChrome: false,
+                steps: restoreSteps,
+                stepDelaySec: restoreStepDelaySec,
+                tolerance: overrideTolerance
+            )
+            let out = Self.runOsascript(script)
+            if !out.isEmpty {
+                let summary = out.split(whereSeparator: \.isNewline).joined(separator: ", ")
+                Log.info("[Duck] Restore: \(summary)")
+            }
         }
     }
 
@@ -204,7 +234,8 @@ final class MusicDucker: @unchecked Sendable {
         duckRatio: Double,
         minVolume: Int,
         steps: Int,
-        stepDelaySec: Double
+        stepDelaySec: Double,
+        includeChrome: Bool = true
     ) -> String {
         let rampMs = Int(Double(steps) * stepDelaySec * 1000.0)
         let delayStr = String(format: "%.3f", stepDelaySec)
@@ -236,9 +267,37 @@ final class MusicDucker: @unchecked Sendable {
             """
         }
 
+        let chromeBlock = includeChrome ? buildChromeOnlyDuckBlock(duckRatio: duckRatio, rampMs: rampMs) : ""
+
+        return """
+        set results to {}
+        \(appBlock("Spotify"))
+        \(appBlock("Music"))
+        \(chromeBlock)
+        set AppleScript's text item delimiters to linefeed
+        return results as text
+        """
+    }
+
+    private static func buildChromeOnlyDuckScript(
+        duckRatio: Double,
+        minVolume: Int,
+        steps: Int,
+        stepDelaySec: Double
+    ) -> String {
+        let rampMs = Int(Double(steps) * stepDelaySec * 1000.0)
+        return """
+        set results to {}
+        \(buildChromeOnlyDuckBlock(duckRatio: duckRatio, rampMs: rampMs))
+        set AppleScript's text item delimiters to linefeed
+        return results as text
+        """
+    }
+
+    private static func buildChromeOnlyDuckBlock(duckRatio: Double, rampMs: Int) -> String {
         let urlCond = chromeDomains.map { "u contains \"\($0)\"" }.joined(separator: " or ")
         let chromeJs = escapeForAppleScript(buildChromeDuckJs(duckRatio: duckRatio, rampMs: rampMs))
-        let chromeBlock = """
+        return """
         if application "Google Chrome" is running then
           try
             tell application "Google Chrome"
@@ -266,14 +325,37 @@ final class MusicDucker: @unchecked Sendable {
           end try
         end if
         """
+    }
 
+    private static func buildChromeOnlyRestoreScript(steps: Int, stepDelaySec: Double) -> String {
+        let rampMs = Int(Double(steps) * stepDelaySec * 1000.0)
+        let urlCond = chromeDomains.map { "u contains \"\($0)\"" }.joined(separator: " or ")
+        let chromeJs = escapeForAppleScript(buildChromeRestoreJs(rampMs: rampMs))
         return """
-        set results to {}
-        \(appBlock("Spotify"))
-        \(appBlock("Music"))
-        \(chromeBlock)
+        set restored to {}
+        if application "Google Chrome" is running then
+          try
+            tell application "Google Chrome"
+              set chromeRestored to 0
+              repeat with w in windows
+                repeat with t in tabs of w
+                  set u to URL of t
+                  if \(urlCond) then
+                    try
+                      set r to execute t javascript "\(chromeJs)"
+                      if (r as integer) > 0 then set chromeRestored to chromeRestored + (r as integer)
+                    end try
+                  end if
+                end repeat
+              end repeat
+              if chromeRestored > 0 then
+                set end of restored to "Chrome:restored"
+              end if
+            end tell
+          end try
+        end if
         set AppleScript's text item delimiters to linefeed
-        return results as text
+        return restored as text
         """
     }
 

@@ -157,7 +157,10 @@ private final class EtherealDictationPanel: NSPanel {
 private final class LeftAsciiWingView: NSView {
     private let container = CALayer()
     private let bgLayer = CAShapeLayer()
-    private let rimLayer = CAShapeLayer()
+    private let mistLayer = CAGradientLayer()
+    private let mistMask = CAShapeLayer()
+    private let rimGradient = CAGradientLayer()
+    private let rimMask = CAShapeLayer()
     private let glyphLayer = CATextLayer()
     private let textLayer = CATextLayer()
     private let waveLayer = CATextLayer()
@@ -168,13 +171,13 @@ private final class LeftAsciiWingView: NSView {
     private var cadenceTimer: Timer?
     private var cadenceTick = 0
 
-    // Neondock Ethereal palette (#0b090d obsidian, #b6b1c4 alabaster, #e06c75 rose-ink, #7e7a8c muted)
-    private static let obsidian = NSColor(srgbRed: 11/255, green: 9/255, blue: 13/255, alpha: 1.0)
-    private static let hairline = NSColor(srgbRed: 46/255, green: 42/255, blue: 58/255, alpha: 0.90)
-    private static let textInk = NSColor(srgbRed: 214/255, green: 210/255, blue: 226/255, alpha: 0.94)
-    private static let mutedInk = NSColor(srgbRed: 126/255, green: 122/255, blue: 140/255, alpha: 0.90)
-    private static let roseInk = NSColor(srgbRed: 224/255, green: 108/255, blue: 117/255, alpha: 1.0)
-    private static let amberInk = NSColor(srgbRed: 217/255, green: 164/255, blue: 91/255, alpha: 1.0)
+    // Ethereal Neondock palette — obsidian base + moonlit rose-pearl luminescence (zero blur lag)
+    private static let obsidian = NSColor(srgbRed: 11/255, green: 9/255, blue: 15/255, alpha: 0.98)
+    private static let pearlInk = NSColor(srgbRed: 240/255, green: 236/255, blue: 250/255, alpha: 0.96)
+    private static let softLavender = NSColor(srgbRed: 186/255, green: 178/255, blue: 208/255, alpha: 0.92)
+    private static let roseLuminous = NSColor(srgbRed: 248/255, green: 148/255, blue: 174/255, alpha: 1.0)
+    private static let roseVivid = NSColor(srgbRed: 255/255, green: 118/255, blue: 154/255, alpha: 1.0)
+    private static let amberLuminous = NSColor(srgbRed: 245/255, green: 196/255, blue: 118/255, alpha: 1.0)
 
     private static let speakFrames = ["⣀⣤⣀", "⣤⣶⣤", "⣶⣿⣶", "⣤⣿⣤", "⣀⣶⣀", "⣤⣀⣤"]
 
@@ -205,10 +208,20 @@ private final class LeftAsciiWingView: NSView {
         bgLayer.fillColor = Self.obsidian.cgColor
         container.addSublayer(bgLayer)
 
-        rimLayer.fillColor = nil
-        rimLayer.lineWidth = 0.75
-        rimLayer.strokeColor = Self.hairline.cgColor
-        container.addSublayer(rimLayer)
+        // Ethereal moonlit mist washing gently inward from the outer curve (zero blur cost)
+        mistLayer.startPoint = CGPoint(x: 0.0, y: 0.15)
+        mistLayer.endPoint = CGPoint(x: 0.92, y: 0.85)
+        mistLayer.mask = mistMask
+        container.addSublayer(mistLayer)
+
+        // Luminous gradient hairline rim fading softly into the obsidian notch
+        rimGradient.startPoint = CGPoint(x: 0.0, y: 0.0)
+        rimGradient.endPoint = CGPoint(x: 1.0, y: 0.5)
+        rimMask.fillColor = nil
+        rimMask.lineWidth = 1.0
+        rimMask.strokeColor = NSColor.white.cgColor
+        rimGradient.mask = rimMask
+        container.addSublayer(rimGradient)
 
         for tl in [glyphLayer, textLayer, waveLayer] {
             tl.contentsScale = scale
@@ -244,7 +257,10 @@ private final class LeftAsciiWingView: NSView {
         let wingRect = CGRect(x: 0.5, y: 0.5, width: w - 0.5, height: h - 0.5)
         let path = Self.leftWingPath(in: wingRect, radius: 10)
         bgLayer.path = path
-        rimLayer.path = path
+        mistLayer.frame = wingRect
+        mistMask.path = Self.leftWingPath(in: CGRect(origin: .zero, size: wingRect.size), radius: 10)
+        rimGradient.frame = CGRect(x: 0, y: 0, width: w, height: h)
+        rimMask.path = path
 
         let cy = h * 0.5
         glyphLayer.frame = CGRect(x: 8, y: cy - 7.5, width: 14, height: 15)
@@ -284,28 +300,55 @@ private final class LeftAsciiWingView: NSView {
         CATransaction.setDisableActions(true)
         if currentRejected {
             glyphLayer.string = "×"
-            glyphLayer.foregroundColor = Self.amberInk.cgColor
+            glyphLayer.foregroundColor = Self.amberLuminous.cgColor
             textLayer.string = "lock"
-            textLayer.foregroundColor = Self.amberInk.cgColor
+            textLayer.foregroundColor = Self.amberLuminous.cgColor
             waveLayer.string = "···"
-            waveLayer.foregroundColor = Self.mutedInk.cgColor
-            rimLayer.strokeColor = Self.amberInk.withAlphaComponent(0.35).cgColor
+            waveLayer.foregroundColor = Self.amberLuminous.withAlphaComponent(0.75).cgColor
+            mistLayer.colors = [
+                Self.amberLuminous.withAlphaComponent(0.24).cgColor,
+                Self.amberLuminous.withAlphaComponent(0.06).cgColor,
+                NSColor.clear.cgColor,
+            ]
+            rimGradient.colors = [
+                Self.amberLuminous.withAlphaComponent(0.68).cgColor,
+                Self.amberLuminous.withAlphaComponent(0.20).cgColor,
+                NSColor.clear.cgColor,
+            ]
         } else if currentSpeaking {
             glyphLayer.string = "✦"
-            glyphLayer.foregroundColor = Self.roseInk.cgColor
+            glyphLayer.foregroundColor = Self.roseVivid.cgColor
             textLayer.string = "mic"
-            textLayer.foregroundColor = Self.textInk.cgColor
+            textLayer.foregroundColor = Self.pearlInk.cgColor
             waveLayer.string = Self.speakFrames[cadenceTick % Self.speakFrames.count]
-            waveLayer.foregroundColor = Self.roseInk.cgColor
-            rimLayer.strokeColor = Self.roseInk.withAlphaComponent(0.38).cgColor
+            waveLayer.foregroundColor = Self.roseVivid.cgColor
+            mistLayer.colors = [
+                Self.roseVivid.withAlphaComponent(0.28).cgColor,
+                Self.softLavender.withAlphaComponent(0.08).cgColor,
+                NSColor.clear.cgColor,
+            ]
+            rimGradient.colors = [
+                Self.roseVivid.withAlphaComponent(0.78).cgColor,
+                Self.softLavender.withAlphaComponent(0.26).cgColor,
+                NSColor.clear.cgColor,
+            ]
         } else {
-            glyphLayer.string = "·"
-            glyphLayer.foregroundColor = Self.roseInk.cgColor
+            glyphLayer.string = "✦"
+            glyphLayer.foregroundColor = Self.roseLuminous.cgColor
             textLayer.string = "mic"
-            textLayer.foregroundColor = Self.mutedInk.cgColor
+            textLayer.foregroundColor = Self.pearlInk.withAlphaComponent(0.88).cgColor
             waveLayer.string = "⣀⣀⣀"
-            waveLayer.foregroundColor = Self.mutedInk.withAlphaComponent(0.65).cgColor
-            rimLayer.strokeColor = Self.hairline.cgColor
+            waveLayer.foregroundColor = Self.roseLuminous.withAlphaComponent(0.72).cgColor
+            mistLayer.colors = [
+                Self.roseLuminous.withAlphaComponent(0.18).cgColor,
+                Self.softLavender.withAlphaComponent(0.06).cgColor,
+                NSColor.clear.cgColor,
+            ]
+            rimGradient.colors = [
+                Self.roseLuminous.withAlphaComponent(0.55).cgColor,
+                Self.softLavender.withAlphaComponent(0.18).cgColor,
+                NSColor.clear.cgColor,
+            ]
         }
         CATransaction.commit()
     }

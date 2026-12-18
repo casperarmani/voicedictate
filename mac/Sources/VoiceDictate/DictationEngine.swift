@@ -45,7 +45,7 @@ final class DictationEngine {
     private var enrollingSamplesRemaining = 0
     private var enrollingTarget = 3
     private var enrollingCollected = 0
-    private var earlyVerifySeq = 0
+    private var earlyVerifyStage = 0
     private var currentUtteranceVerified = false
 
     private var settings: DictationSettings
@@ -390,6 +390,7 @@ final class DictationEngine {
                 speechChunks = 1
                 silenceChunks = 0
                 currentUtteranceVerified = false
+                earlyVerifyStage = 0
                 let u = Utterance(seq: nextSeq)
                 nextSeq += 1
                 current = u
@@ -414,22 +415,26 @@ final class DictationEngine {
             silenceChunks = 0
             speechChunks += 1
             lastSpeechAt = now()
-            // After ~480 ms of speech, run a fast (~12 ms) CAM++ check so Spotify ONLY ducks
-            // for YOUR voice — never for background videos, music, or other people talking!
+            // Pure-speech mid-utterance CAM++ probes (stripping the 500ms pre-roll music!)
+            // Stage 1 at 448ms (14 chunks) and Stage 2 retry at 896ms (28 chunks) so Spotify
+            // lowers consistently on YOUR voice every single time while ignoring background audio!
             if settings.voiceLock,
                !currentUtteranceVerified,
-               speechChunks == 15,
                let u = current,
-               earlyVerifySeq != u.seq {
-                earlyVerifySeq = u.seq
+               (speechChunks == 14 && earlyVerifyStage < 1) || (speechChunks == 28 && earlyVerifyStage < 2) {
+                let stage = speechChunks == 14 ? 1 : 2
+                earlyVerifyStage = stage
                 let seq = u.seq
-                let probeSamples = u.samples
-                let earlyThresh = max(0.38, settings.voiceLockThreshold - 0.06)
+                let speechSampleCount = min(u.samples.count, speechChunks * 512)
+                let probeSamples = Array(u.samples.suffix(speechSampleCount))
+                let earlyThresh: Float = stage == 1
+                    ? max(0.32, settings.voiceLockThreshold - 0.14)
+                    : max(0.36, settings.voiceLockThreshold - 0.10)
                 Task.detached(priority: .userInitiated) { [weak self] in
                     guard let self else { return }
                     let res = await self.speaker.verify(probeSamples, speechMs: 1000, customThreshold: earlyThresh)
                     self.queue.async {
-                        guard self.inSpeech, self.current?.seq == seq, res.accepted else { return }
+                        guard self.inSpeech, self.current?.seq == seq, !self.currentUtteranceVerified, res.accepted else { return }
                         self.currentUtteranceVerified = true
                         self.main { self.onVerifiedSpeaking?(true) }
                     }

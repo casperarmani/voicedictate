@@ -19,11 +19,20 @@ BIN=".build/arm64-apple-macosx/release/VoiceDictate"
 
 echo "==> Assembling bundle"
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Frameworks"
 cp "$BIN" "$APP/Contents/MacOS/VoiceDictate"
 cp Info.plist "$APP/Contents/Info.plist"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/"
 cp -R Resources/silero_vad.mlmodelc "$APP/Contents/Resources/"
+
+ORT_DYLIB="/opt/homebrew/opt/onnxruntime/lib/libonnxruntime.1.dylib"
+if [[ -f "$ORT_DYLIB" ]]; then
+    cp -L "$ORT_DYLIB" "$APP/Contents/Frameworks/libonnxruntime.1.dylib"
+    chmod 755 "$APP/Contents/Frameworks/libonnxruntime.1.dylib"
+    install_name_tool -id "@rpath/libonnxruntime.1.dylib" "$APP/Contents/Frameworks/libonnxruntime.1.dylib"
+    install_name_tool -change "$ORT_DYLIB" "@rpath/libonnxruntime.1.dylib" "$APP/Contents/MacOS/VoiceDictate" 2>/dev/null || true
+    install_name_tool -change "/opt/homebrew/opt/onnxruntime/lib/libonnxruntime.1.32.0.dylib" "@rpath/libonnxruntime.1.dylib" "$APP/Contents/MacOS/VoiceDictate" 2>/dev/null || true
+fi
 
 # A stable signing identity keeps macOS permissions (Microphone, Accessibility)
 # attached to the app across rebuilds. Ad-hoc signing would reset them every build.
@@ -34,6 +43,9 @@ if [[ -z "$IDENTITY" ]]; then
     IDENTITY="-"
 fi
 echo "==> Signing with $IDENTITY"
+if [[ -f "$APP/Contents/Frameworks/libonnxruntime.1.dylib" ]]; then
+    codesign --force --sign "$IDENTITY" "$APP/Contents/Frameworks/libonnxruntime.1.dylib"
+fi
 codesign --force --deep --sign "$IDENTITY" --identifier "$BUNDLE_ID" "$APP"
 
 echo "==> Installing to $DEST"

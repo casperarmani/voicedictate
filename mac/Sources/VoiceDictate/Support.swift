@@ -124,6 +124,10 @@ struct DictationSettings: Equatable {
     // OpenAI's noise reduction clips "s" sounds on short words ("send" -> "and"), and our own
     // speech detector already keeps background noise from being sent, so it's off by default.
     var noiseReduction = "off"        // auto, far_field, near_field, off
+    var voiceLock = true              // CAM++ speaker verification (only paste my voice)
+    var voiceLockThreshold: Float = 0.48 // cosine similarity threshold (0.35..0.65)
+    var duckMusic = true              // smoothly lower Spotify / Apple Music / Chrome while speaking
+    var duckPercent = 56              // matches Mac Jarvis perceptual slider (56%)
 
     static let models = ["gpt-live-transcribe", "gpt-transcribe", "gpt-4o-mini-transcribe"]
     static let delays = ["minimal", "low", "medium", "high", "xhigh"]
@@ -135,6 +139,8 @@ struct DictationSettings: Equatable {
         static let prefixMs = "prefixMs", autoPaste = "autoPaste", restoreClipboard = "restoreClipboard"
         static let sendCommand = "sendCommand"
         static let preferBuiltInMic = "preferBuiltInMic", noiseReduction = "noiseReduction"
+        static let voiceLock = "voiceLock", voiceLockThreshold = "voiceLockThreshold"
+        static let duckMusic = "duckMusic", duckPercent = "duckPercent"
     }
 
     static func load(_ d: UserDefaults = .standard) -> DictationSettings {
@@ -153,10 +159,16 @@ struct DictationSettings: Equatable {
         if d.object(forKey: Key.sendCommand) != nil { s.sendCommand = d.bool(forKey: Key.sendCommand) }
         if d.object(forKey: Key.preferBuiltInMic) != nil { s.preferBuiltInMic = d.bool(forKey: Key.preferBuiltInMic) }
         if let v = d.string(forKey: Key.noiseReduction) { s.noiseReduction = v }
+        if d.object(forKey: Key.voiceLock) != nil { s.voiceLock = d.bool(forKey: Key.voiceLock) }
+        if d.object(forKey: Key.voiceLockThreshold) != nil { s.voiceLockThreshold = d.float(forKey: Key.voiceLockThreshold) }
+        if d.object(forKey: Key.duckMusic) != nil { s.duckMusic = d.bool(forKey: Key.duckMusic) }
+        if d.object(forKey: Key.duckPercent) != nil { s.duckPercent = d.integer(forKey: Key.duckPercent) }
         s.vadThreshold = min(max(s.vadThreshold, 0.1), 0.95)
+        s.voiceLockThreshold = min(max(s.voiceLockThreshold, 0.30), 0.70)
         s.silenceMs = min(max(s.silenceMs, 100), 3000)
         s.minSpeechMs = min(max(s.minSpeechMs, 0), 2000)
         s.prefixMs = min(max(s.prefixMs, 0), 1500)
+        s.duckPercent = min(max(s.duckPercent, 15), 85)
         return s
     }
 

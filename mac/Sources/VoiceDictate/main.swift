@@ -6,8 +6,46 @@ import Foundation
 let args = CommandLine.arguments
 if let i = args.firstIndex(of: "--test") {
     runFileTest(Array(args[(i + 1)...]).filter { !$0.hasPrefix("--") })
+} else if args.contains("--verify-speaker") {
+    runSpeakerSelfTest()
 } else {
     VoiceDictateApp.main()
+}
+
+func runSpeakerSelfTest() -> Never {
+    let verifier = SpeakerVerifier()
+    let wavArg = args.firstIndex(of: "--verify-speaker").flatMap { idx in
+        idx + 1 < args.count ? args[idx + 1] : nil
+    }
+    verifier.prepare { st in
+        print("modelReady=\(st.modelReady) enrolled=\(st.enrolled) samples=\(st.sampleCount) path=\(st.voiceprintPath)")
+        let samples: [Float]
+        if let wavArg, let loaded = loadMono16k(wavArg) {
+            samples = loaded
+        } else {
+            let n = 19200
+            var sine = [Float](repeating: 0, count: n)
+            for i in 0..<n {
+                sine[i] = 0.25 * sin(2.0 * Float.pi * 220.0 * Float(i) / 16000.0)
+            }
+            samples = sine
+        }
+        Task {
+            let t0 = now()
+            let emb = await verifier.extractEmbedding(samples)
+            let ms = (now() - t0) * 1000.0
+            let ver = await verifier.verify(samples, speechMs: Int(Double(samples.count) / 16.0))
+            if let emb {
+                let head = emb.prefix(6).map { String(format: "%.5f", $0) }.joined(separator: ",")
+                print(String(format: "dim=%d time=%.1fms head=[%@] score_vs_casper=%.4f accepted=%@",
+                             emb.count, ms, head, ver.score, ver.accepted ? "true" : "false"))
+            } else {
+                print("FAILED: embedding nil")
+            }
+            exit(0)
+        }
+    }
+    dispatchMain()
 }
 
 func runFileTest(_ paths: [String]) -> Never {

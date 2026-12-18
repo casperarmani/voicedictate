@@ -28,6 +28,13 @@ struct MenuContent: View {
         Text(statusTitle(state))
         Button(state.wantsListening ? "Pause Listening" : "Start Listening") { state.toggle() }
         Divider()
+        Button(state.voiceLockEnabled
+               ? "✓ Voice Lock (Only My Voice)"
+               : "Voice Lock (Off)") { state.toggleVoiceLock() }
+        Button(state.duckMusicEnabled
+               ? "✓ Duck Music While Speaking"
+               : "Duck Music (Off)") { state.toggleDuckMusic() }
+        Divider()
         Button("Open Voice Dictate") {
             openWindow(id: "main")
             NSApp.activate(ignoringOtherApps: true)
@@ -95,6 +102,20 @@ struct MainView: View {
                 Text(state.wantsListening ? "Speak anywhere — text is typed where your cursor is."
                                           : "Press F5 or the button to start.")
                     .font(.callout).foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    if state.voiceLockEnabled && state.voiceLockEnrolled && state.voiceLockModelReady {
+                        let recentReject = state.lastRejectedAt.map { Date().timeIntervalSince($0) < 3.0 } ?? false
+                        Label(recentReject ? "Ignored other voice" : "Voice Lock (\(state.voiceLockSamples))",
+                              systemImage: recentReject ? "person.crop.circle.badge.xmark" : "person.wave.2.fill")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(recentReject ? .orange : .green)
+                    }
+                    if state.duckMusicEnabled {
+                        Label("Auto-duck", systemImage: "speaker.wave.1.fill")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
+                }
             }
             Spacer()
             Button(state.wantsListening ? "Pause" : "Start") { state.toggle() }
@@ -214,6 +235,10 @@ struct SettingsView: View {
     @AppStorage(K.sendCommand) private var sendCommand = d.sendCommand
     @AppStorage(K.noiseReduction) private var noiseReduction = d.noiseReduction
     @AppStorage(K.preferBuiltInMic) private var builtIn = d.preferBuiltInMic
+    @AppStorage(K.voiceLock) private var voiceLock = d.voiceLock
+    @AppStorage(K.voiceLockThreshold) private var voiceLockThreshold = Double(d.voiceLockThreshold)
+    @AppStorage(K.duckMusic) private var duckMusic = d.duckMusic
+    @AppStorage(K.duckPercent) private var duckPercent = d.duckPercent
 
     var body: some View {
         Form {
@@ -242,6 +267,38 @@ struct SettingsView: View {
                 Text(String(format: "%.2f", threshold)).monospacedDigit().frame(width: 36)
             }
             Toggle("Use built-in microphone", isOn: $builtIn)
+            Toggle("Voice Lock — only transcribe my voice", isOn: $voiceLock)
+            if voiceLock {
+                HStack {
+                    Text("Voice Lock strictness")
+                    Slider(value: $voiceLockThreshold, in: 0.35...0.65, step: 0.02)
+                    Text(String(format: "%.2f", voiceLockThreshold)).monospacedDigit().frame(width: 38)
+                }
+                HStack {
+                    Text(state.isEnrollingVoice
+                         ? "Speak \(state.enrollTarget - state.enrollCollected) natural sentence(s) into Mac mic (\(state.enrollCollected)/\(state.enrollTarget))…"
+                         : state.voiceLockModelReady && state.voiceLockEnrolled
+                           ? "Synced with Jarvis voiceprint (\(state.voiceLockSamples) samples)."
+                           : "Enroll your voice below or in Jarvis to activate.")
+                        .font(.caption).foregroundStyle(state.isEnrollingVoice ? .orange : .secondary)
+                    Spacer()
+                    Button(state.isEnrollingVoice ? "Cancel" : "Add Mac Mic Samples") {
+                        state.toggleVoiceEnrollment()
+                    }
+                    .controlSize(.small)
+                }
+            }
+            Toggle("Duck Spotify / Music / YouTube while speaking", isOn: $duckMusic)
+            if duckMusic {
+                HStack {
+                    Text("Music level while dictating")
+                    Slider(value: Binding(
+                        get: { Double(duckPercent) },
+                        set: { duckPercent = Int($0.rounded()) }
+                    ), in: 15...80, step: 5)
+                    Text("\(duckPercent)%").monospacedDigit().frame(width: 38)
+                }
+            }
             if engine == "openai" {
                 Toggle("OpenAI noise reduction (can drop \"s\" sounds on short words)", isOn: Binding(
                     get: { noiseReduction != "off" }, set: { noiseReduction = $0 ? "auto" : "off" }))

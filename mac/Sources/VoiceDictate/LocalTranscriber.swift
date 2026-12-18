@@ -1,6 +1,32 @@
 import FluidAudio
 import Foundation
 
+/// Serializes Core ML Parakeet inference so two utterances can never collide inside FluidAudio's
+/// single `AsrManager` instance (which previously caused occasional freezes / queued backlog).
+private actor SerialAsrRunner {
+    private var asr: AsrManager?
+    private var decoderLayers = 0
+
+    func setModel(_ asr: AsrManager, decoderLayers: Int) {
+        self.asr = asr
+        self.decoderLayers = decoderLayers
+    }
+
+    func transcribe(_ samples: [Float]) async throws -> String {
+        guard let asr else {
+            throw NSError(domain: "VoiceDictate", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey: "Speech model not loaded"])
+        }
+        // Very short clips (a lone "send") are more reliable with a little trailing silence.
+        var audio = samples
+        if audio.count < 16000 {
+            audio += [Float](repeating: 0, count: 16000 - audio.count)
+        }
+        var st = TdtDecoderState.make(decoderLayers: decoderLayers)
+        return try await asr.transcribe(audio, decoderState: &st).text
+    }
+}
+
 /// On-device speech-to-text with NVIDIA Parakeet TDT 0.6B v2 (Core ML, Neural Engine) via
 /// FluidAudio. One finished utterance in (16 kHz mono floats), text out in ~40 ms.
 /// The model (~440 MB) downloads once to ~/Library/Application Support/FluidAudio/Models.
@@ -13,8 +39,7 @@ final class LocalTranscriber {
         didSet { let s = state; DispatchQueue.main.async { self.onState?(s) } }
     }
 
-    private var asr: AsrManager?
-    private var decoderLayers = 0
+    private let runner = SerialAsrRunner()
     private let lock = NSLock()
 
     var isReady: Bool { lock.withLock { state == .ready } }
@@ -45,12 +70,10 @@ final class LocalTranscriber {
                 let asr = AsrManager(config: .default)
                 try await asr.loadModels(models)
                 let layers = await asr.decoderLayerCount
+                await self.runner.setModel(asr, decoderLayers: layers)
                 // Warm-up so the first real sentence isn't slow.
-                var st = TdtDecoderState.make(decoderLayers: layers)
-                _ = try? await asr.transcribe([Float](repeating: 0, count: 16000), decoderState: &st)
+                _ = try? await self.runner.transcribe([Float](repeating: 0, count: 16000))
                 self.lock.withLock {
-                    self.asr = asr
-                    self.decoderLayers = layers
                     self.state = .ready
                 }
                 Log.info(String(format: "[Local] Parakeet ready in %.1f s", now() - t0))
@@ -61,18 +84,27 @@ final class LocalTranscriber {
         }
     }
 
-    /// Transcribes one utterance. Throws if the model isn't loaded.
+    /// Transcribes one utterance serially with an 8-second safety timeout so CoreML can never
+    /// wedge the dictation pipeline.
     func transcribe(_ samples: [Float]) async throws -> String {
-        let (asr, layers): (AsrManager?, Int) = lock.withLock { (self.asr, self.decoderLayers) }
-        guard let asr else {
+        guard isReady else {
             throw NSError(domain: "VoiceDictate", code: 2,
                           userInfo: [NSLocalizedDescriptionKey: "Speech model not loaded"])
         }
-        // Very short clips (a lone "send") are more reliable with a little trailing silence.
-        var audio = samples
-        if audio.count < 16000 { audio += [Float](repeating: 0, count: 16000 - audio.count) }
-        var st = TdtDecoderState.make(decoderLayers: layers)
-        return try await asr.transcribe(audio, decoderState: &st).text
+        let runner = self.runner
+        return try await withThrowingTaskGroup(of: String.self) { group in
+            group.addTask {
+                try await runner.transcribe(samples)
+            }
+            group.addTask {
+                try await Task.sleep(nanoseconds: 8_000_000_000)
+                throw NSError(domain: "VoiceDictate", code: 3,
+                              userInfo: [NSLocalizedDescriptionKey: "Parakeet transcription timed out"])
+            }
+            let first = try await group.next()!
+            group.cancelAll()
+            return first
+        }
     }
 
     /// Parakeet sometimes starts lowercase or skips the final period; tidy that up so pasted

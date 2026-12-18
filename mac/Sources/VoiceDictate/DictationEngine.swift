@@ -24,8 +24,10 @@ final class DictationEngine {
     static let sessionMaxAgeSec = 28.0 * 60     // rotate even when busy (replay makes it lossless)
     static let idleQuietSec = 2.0
     static let configureTimeoutSec = 15.0
-    static let staleTranscriptSec = 20.0        // give up on an utterance with no transcript
+    static let staleTranscriptSec = 10.0        // give up on an utterance with no transcript
     static let staleReplaySec = 20.0            // don't replay speech older than this after an outage
+    static let maxUtteranceSec = 28.0           // cap utterance length so noisy rooms can never freeze VAD
+    static let stopFlushFreshnessSec = 1.8      // only commit in-progress speech on pause if recently active
     static let backoffInitial = 0.5
     static let backoffMax = 8.0                 // stays well inside staleReplaySec
     static let pausedDisconnectSec = 120.0      // drop the idle socket this long after pausing
@@ -36,6 +38,15 @@ final class DictationEngine {
     var onStatus: ((EngineStatus) -> Void)?
     var onTranscript: ((String, Double?) -> Void)?   // text, ms from end of speech to text
     var onSpeaking: ((Bool) -> Void)?
+    var onVerifiedSpeaking: ((Bool) -> Void)?         // fires ONLY once CAM++ confirms it's your voice (or raw VAD if Voice Lock off)
+    var onSpeakerRejected: ((Float, Float) -> Void)? // score, threshold
+    var onEnrollProgress: ((Int, Int, Bool) -> Void)? // collected, target, done
+
+    private var enrollingSamplesRemaining = 0
+    private var enrollingTarget = 3
+    private var enrollingCollected = 0
+    private var earlyVerifySeq = 0
+    private var currentUtteranceVerified = false
 
     private var settings: DictationSettings
     private var apiKey: String
@@ -43,6 +54,7 @@ final class DictationEngine {
     private let resampler = Resampler()
     private let capture = AudioCapture()
     let local = LocalTranscriber()
+    let speaker = SpeakerVerifier()
     private var useLocal: Bool { settings.engine == "local" }
     private var captureEnabled = true
 
@@ -79,7 +91,8 @@ final class DictationEngine {
     private final class Utterance {
         let seq: Int
         var audio = Data()              // 24 kHz PCM16, for OpenAI (and replay)
-        var samples: [Float] = []       // 16 kHz float, for the local model
+        var samples: [Float] = []       // 16 kHz float, for the local model + CAM++ voice lock
+        var speechMs: Int = 0
         var lastAudioAt = now()
         var committedAt: Double?
         var speechEndAt: Double?
@@ -158,6 +171,26 @@ final class DictationEngine {
     func start() { queue.async { self.startLocked() } }
     func stop() { queue.async { self.stopLocked() } }
 
+    func beginVoiceEnrollment(targetSamples: Int = 3) {
+        queue.async {
+            self.enrollingTarget = max(1, targetSamples)
+            self.enrollingCollected = 0
+            self.enrollingSamplesRemaining = self.enrollingTarget
+            self.speaker.prepare()
+            Log.info("[VoiceLock] Started Mac voice enrollment (\(self.enrollingTarget) sentences)")
+            self.main { self.onEnrollProgress?(0, self.enrollingTarget, false) }
+        }
+    }
+
+    func cancelVoiceEnrollment() {
+        queue.async {
+            guard self.enrollingSamplesRemaining > 0 else { return }
+            self.enrollingSamplesRemaining = 0
+            self.enrollingCollected = 0
+            self.main { self.onEnrollProgress?(0, self.enrollingTarget, false) }
+        }
+    }
+
     func update(settings new: DictationSettings, apiKey key: String) {
         queue.async {
             let old = self.settings
@@ -221,7 +254,15 @@ final class DictationEngine {
         preroll.removeAll()
         resampler.reset()
         vad.reset()   // a bad state in the speech detector must not survive pause/resume
+        // Drop any stale pre-pause pending utterances so toggling off->on NEVER pastes old text.
+        let t = now()
+        let dropped = pending.filter { $0.transcript == nil && t - $0.lastAudioAt > 4.0 }.count
+        if dropped > 0 {
+            pending.removeAll { $0.transcript == nil && t - $0.lastAudioAt > 4.0 }
+            Log.info("[Engine] Cleared \(dropped) stale pre-pause utterance(s) on resume")
+        }
         lastAudioAt = now()
+        speaker.prepare()
         if captureEnabled {
             do {
                 try capture.start(preferBuiltIn: settings.preferBuiltInMic)
@@ -249,7 +290,24 @@ final class DictationEngine {
         micError = nil
         stoppedAt = now()
         capture.stop()
-        if inSpeech { endUtterance() }
+        if inSpeech {
+            let freshSpeech = (now() - lastSpeechAt) <= Self.stopFlushFreshnessSec
+            if freshSpeech {
+                endUtterance()
+            } else {
+                // Discard stale stuck buffer instead of pasting ancient noise on toggle-off
+                Log.info("[VAD] Discarded stale speech buffer on pause")
+                let wasVerified = currentUtteranceVerified
+                currentUtteranceVerified = false
+                inSpeech = false
+                current = nil
+                silenceChunks = 0
+                main {
+                    self.onSpeaking?(false)
+                    if wasVerified { self.onVerifiedSpeaking?(false) }
+                }
+            }
+        }
         Log.info("Paused listening")
         refreshStatus()
     }
@@ -331,6 +389,7 @@ final class DictationEngine {
                 inSpeech = true
                 speechChunks = 1
                 silenceChunks = 0
+                currentUtteranceVerified = false
                 let u = Utterance(seq: nextSeq)
                 nextSeq += 1
                 current = u
@@ -341,6 +400,10 @@ final class DictationEngine {
                 winSpeech += 1
                 Log.debug("[VAD] Speech started")
                 main { self.onSpeaking?(true) }
+                if !settings.voiceLock {
+                    currentUtteranceVerified = true
+                    main { self.onVerifiedSpeaking?(true) }
+                }
             }
             return
         }
@@ -351,10 +414,34 @@ final class DictationEngine {
             silenceChunks = 0
             speechChunks += 1
             lastSpeechAt = now()
+            // After ~480 ms of speech, run a fast (~12 ms) CAM++ check so Spotify ONLY ducks
+            // for YOUR voice — never for background videos, music, or other people talking!
+            if settings.voiceLock,
+               !currentUtteranceVerified,
+               speechChunks == 15,
+               let u = current,
+               earlyVerifySeq != u.seq {
+                earlyVerifySeq = u.seq
+                let seq = u.seq
+                let probeSamples = u.samples
+                let earlyThresh = max(0.38, settings.voiceLockThreshold - 0.06)
+                Task.detached(priority: .userInitiated) { [weak self] in
+                    guard let self else { return }
+                    let res = await self.speaker.verify(probeSamples, speechMs: 1000, customThreshold: earlyThresh)
+                    self.queue.async {
+                        guard self.inSpeech, self.current?.seq == seq, res.accepted else { return }
+                        self.currentUtteranceVerified = true
+                        self.main { self.onVerifiedSpeaking?(true) }
+                    }
+                }
+            }
         } else {
             silenceChunks += 1
         }
         if silenceChunks * chunkMs >= settings.silenceMs {
+            endUtterance()
+        } else if let u = current, u.samples.count >= Int(Self.maxUtteranceSec * 16000) {
+            Log.info("[VAD] Reached \(Int(Self.maxUtteranceSec))s utterance cap; splitting cleanly")
             endUtterance()
         }
     }
@@ -362,11 +449,17 @@ final class DictationEngine {
     /// Speech ended (or capture stopped): commit or discard the current utterance.
     private func endUtterance() {
         guard let u = current else { inSpeech = false; return }
+        let wasVerified = currentUtteranceVerified
+        currentUtteranceVerified = false
         inSpeech = false
         current = nil
         let speechMs = speechChunks * 32
+        u.speechMs = speechMs
         silenceChunks = 0
-        main { self.onSpeaking?(false) }
+        main {
+            self.onSpeaking?(false)
+            if wasVerified { self.onVerifiedSpeaking?(false) }
+        }
         if speechMs < settings.minSpeechMs {
             Log.debug("[VAD] Ignored \(speechMs) ms blip")
             if connReady && !useLocal { conn?.send(["type": "input_audio_buffer.clear"]) }
@@ -394,22 +487,73 @@ final class DictationEngine {
 
     private var localInFlight = Set<Int>()
 
-    /// Runs Parakeet on a finished utterance. If the model is still loading, the utterance
-    /// waits in `pending` and is picked up by drainLocalQueue() once it's ready.
+    /// Runs Parakeet and WeSpeaker CAM++ Voice Lock IN PARALLEL on a finished utterance
+    /// (CAM++ takes ~10 ms while Parakeet takes ~40-100 ms -> 0 ms added latency).
     private func transcribeLocally(_ u: Utterance) {
         guard local.isReady else { local.prepare(); return }
         guard !localInFlight.contains(u.seq) else { return }
         localInFlight.insert(u.seq)
         let samples = u.samples
+        let speechMs = u.speechMs
+        let voiceLockEnabled = settings.voiceLock
+        let voiceThreshold = settings.voiceLockThreshold
+        let isEnrolling = enrollingSamplesRemaining > 0
+
+        // During Mac voice enrollment, capture sample into shared voiceprint.json instead of pasting
+        if isEnrolling {
+            Task.detached(priority: .userInitiated) { [weak self] in
+                guard let self else { return }
+                let status = speechMs >= 450
+                    ? await self.speaker.addEnrollmentSample(samples, source: "voicedictate-mac")
+                    : nil
+                self.queue.async {
+                    self.localInFlight.remove(u.seq)
+                    u.transcript = ""
+                    if status != nil && self.enrollingSamplesRemaining > 0 {
+                        self.enrollingCollected += 1
+                        self.enrollingSamplesRemaining -= 1
+                        let done = self.enrollingSamplesRemaining == 0
+                        let collected = self.enrollingCollected
+                        let target = self.enrollingTarget
+                        Log.info("[VoiceLock] Enrolled Mac sample \(collected)/\(target)")
+                        self.main { self.onEnrollProgress?(collected, target, done) }
+                    }
+                    self.flush()
+                }
+            }
+            return
+        }
+
         Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
-            let result: Result<String, Error>
-            do { result = .success(try await self.local.transcribe(samples)) }
-            catch { result = .failure(error) }
+            async let transcriptTask: Result<String, Error> = {
+                do { return .success(try await self.local.transcribe(samples)) }
+                catch { return .failure(error) }
+            }()
+            async let verifyTask: SpeakerVerifier.VerifyResult? = voiceLockEnabled
+                ? await self.speaker.verify(samples, speechMs: speechMs, customThreshold: voiceThreshold)
+                : nil
+
+            let result = await transcriptTask
+            let verify = await verifyTask
+
             self.queue.async {
                 self.localInFlight.remove(u.seq)
                 switch result {
-                case .success(let text): u.transcript = LocalTranscriber.tidy(text)
+                case .success(let text):
+                    let tidy = LocalTranscriber.tidy(text)
+                    if let v = verify, !v.accepted {
+                        Log.info(String(format: "[VoiceLock] Rejected other voice (score=%.3f < %.2f, %d ms): \"%@\"",
+                                        v.score, v.threshold, speechMs, String(tidy.prefix(64))))
+                        u.transcript = ""
+                        self.main { self.onSpeakerRejected?(v.score, v.threshold) }
+                    } else {
+                        if let v = verify, v.enrolled && v.modelReady {
+                            Log.debug(String(format: "[VoiceLock] Accepted (score=%.3f >= %.2f, %d ms)",
+                                             v.score, v.threshold, speechMs))
+                        }
+                        u.transcript = tidy
+                    }
                 case .failure(let error):
                     Log.warn("[Local] Transcription failed: \(error.localizedDescription)")
                     u.failed = true

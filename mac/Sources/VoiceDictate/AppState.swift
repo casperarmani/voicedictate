@@ -27,10 +27,22 @@ final class AppState: ObservableObject {
     @Published var launchNeedsApproval = SMAppService.mainApp.status == .requiresApproval
     @Published var keySaveFailed = false
     @Published var fatalMessage: String?
+    @Published var voiceLockEnabled = DictationSettings.load().voiceLock
+    @Published var voiceLockEnrolled = false
+    @Published var voiceLockSamples = 0
+    @Published var voiceLockModelReady = false
+    @Published var lastRejectedAt: Date?
+    @Published var duckMusicEnabled = DictationSettings.load().duckMusic
+    @Published var isEnrollingVoice = false
+    @Published var enrollCollected = 0
+    @Published var enrollTarget = 3
 
     private var engine: DictationEngine?
     private let paster = Paster()
     private let micKey = MicKeyMonitor()
+    private let ducker = MusicDucker()
+    private var duckRestoreWork: DispatchWorkItem?
+    private var verifiedSpeaking = false
     private var settings = DictationSettings.load()
     private var pollTimer: Timer?
     private var settingsDebounce: DispatchWorkItem?
@@ -56,14 +68,54 @@ final class AppState: ObservableObject {
         }
         let engine = DictationEngine(apiKey: apiKey ?? "", settings: settings, vad: vad)
         engine.onStatus = { [weak self] s in self?.status = s }
-        engine.onSpeaking = { [weak self] s in self?.speaking = s }
+        engine.onSpeaking = { [weak self] isSpeaking in
+            self?.speaking = isSpeaking
+        }
+        engine.onVerifiedSpeaking = { [weak self] isVerifiedSpeaking in
+            guard let self else { return }
+            self.verifiedSpeaking = isVerifiedSpeaking
+            self.handleSpeakingForDucking(isVerifiedSpeaking)
+        }
         engine.onTranscript = { [weak self] text, latency in self?.deliver(text, latency) }
+        engine.onSpeakerRejected = { [weak self] _, _ in
+            guard let self else { return }
+            let stamp = Date()
+            self.lastRejectedAt = stamp
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+                if self?.lastRejectedAt == stamp { self?.lastRejectedAt = nil }
+            }
+        }
+        engine.onEnrollProgress = { [weak self] collected, target, done in
+            guard let self else { return }
+            self.enrollCollected = collected
+            self.enrollTarget = target
+            self.isEnrollingVoice = !done && target > 0 && collected < target
+            if done {
+                self.isEnrollingVoice = false
+                NSSound(named: "Glass")?.play()
+                self.engine?.speaker.getStatus { [weak self] st in
+                    self?.applyVoiceLockStatus(st)
+                }
+            }
+        }
         self.engine = engine
+
+        ducker.configure(enabled: settings.duckMusic, duckPercent: settings.duckPercent)
+        engine.speaker.prepare { [weak self] st in
+            self?.applyVoiceLockStatus(st)
+        }
 
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
         ) { [weak self] _ in
             Task { @MainActor in self?.engine?.handleWake() }
+        }
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.ducker.restoreSync()
+            }
         }
         NotificationCenter.default.addObserver(
             forName: UserDefaults.didChangeNotification, object: nil, queue: .main
@@ -110,8 +162,64 @@ final class AppState: ObservableObject {
 
     func stop() {
         wantsListening = false
+        verifiedSpeaking = false
+        duckRestoreWork?.cancel()
+        duckRestoreWork = nil
         engine?.stop()
+        ducker.restore()
         NSSound(named: "Pop")?.play()
+    }
+
+    func toggleVoiceEnrollment() {
+        if isEnrollingVoice {
+            isEnrollingVoice = false
+            engine?.cancelVoiceEnrollment()
+        } else {
+            if !wantsListening { start() }
+            isEnrollingVoice = true
+            enrollCollected = 0
+            enrollTarget = 3
+            engine?.beginVoiceEnrollment(targetSamples: 3)
+        }
+    }
+
+    private func handleSpeakingForDucking(_ isSpeaking: Bool) {
+        guard settings.duckMusic else { return }
+        if isSpeaking {
+            duckRestoreWork?.cancel()
+            duckRestoreWork = nil
+            ducker.duck()
+        } else {
+            scheduleDuckRestore(delay: 2.2)
+        }
+    }
+
+    private func scheduleDuckRestore(delay: TimeInterval) {
+        duckRestoreWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.verifiedSpeaking else { return }
+            self.ducker.restore()
+        }
+        duckRestoreWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    func toggleVoiceLock() {
+        let next = !voiceLockEnabled
+        UserDefaults.standard.set(next, forKey: DictationSettings.Key.voiceLock)
+        settingsChanged()
+    }
+
+    func toggleDuckMusic() {
+        let next = !duckMusicEnabled
+        UserDefaults.standard.set(next, forKey: DictationSettings.Key.duckMusic)
+        settingsChanged()
+    }
+
+    private func applyVoiceLockStatus(_ st: SpeakerVerifier.Status) {
+        voiceLockModelReady = st.modelReady
+        voiceLockEnrolled = st.enrolled
+        voiceLockSamples = st.sampleCount
     }
 
     func saveAPIKey(_ key: String) {
@@ -162,7 +270,18 @@ final class AppState: ObservableObject {
         guard new != settings else { return }
         settings = new
         usesOpenAI = new.engine == "openai"
+        voiceLockEnabled = new.voiceLock
+        duckMusicEnabled = new.duckMusic
+        ducker.configure(enabled: new.duckMusic, duckPercent: new.duckPercent)
+        if !new.duckMusic {
+            duckRestoreWork?.cancel()
+            duckRestoreWork = nil
+            ducker.restore()
+        }
         engine?.update(settings: new, apiKey: apiKey ?? "")
+        engine?.speaker.getStatus { [weak self] st in
+            self?.applyVoiceLockStatus(st)
+        }
     }
 
     private func refreshPermissions() {

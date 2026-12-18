@@ -12,11 +12,30 @@ let package = Package(
                  revision: "fc5c5f0", traits: []),
     ],
     targets: [
+        .target(
+            name: "COrtSpeaker",
+            path: "Sources/COrtSpeaker",
+            publicHeadersPath: "include",
+            cSettings: [
+                .unsafeFlags(["-I/opt/homebrew/opt/onnxruntime/include/onnxruntime"]),
+            ]
+        ),
         .executableTarget(
             name: "VoiceDictate",
-            dependencies: [.product(name: "FluidAudio", package: "FluidAudio")],
+            dependencies: [
+                .product(name: "FluidAudio", package: "FluidAudio"),
+                "COrtSpeaker",
+            ],
             path: "Sources/VoiceDictate",
-            swiftSettings: [.swiftLanguageMode(.v5)]
-        )
+            swiftSettings: [.swiftLanguageMode(.v5)],
+            linkerSettings: [
+                .unsafeFlags([
+                    "-L/opt/homebrew/opt/onnxruntime/lib",
+                    "-lonnxruntime",
+                    "-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks",
+                    "-Xlinker", "-rpath", "-Xlinker", "/opt/homebrew/opt/onnxruntime/lib",
+                ]),
+            ]
+        ),
     ]
 )

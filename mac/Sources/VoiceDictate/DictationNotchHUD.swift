@@ -20,7 +20,9 @@ final class DictationNotchHUD {
     private var isRejected = false
     private var hideGeneration = 0
 
-    private static let panelWidth: CGFloat = 114
+    private static let visibleWidth: CGFloat = 110
+    private static let notchOverlap: CGFloat = 16
+    private static let panelWidth: CGFloat = visibleWidth + notchOverlap
 
     init() {
         screenObserver = NotificationCenter.default.addObserver(
@@ -107,16 +109,20 @@ final class DictationNotchHUD {
 
         let notchH: CGFloat
         let xPos: CGFloat
+        let overlap: CGFloat
         if hasNotch, let leftArea = screen.auxiliaryTopLeftArea {
             notchH = max(28, min(38, screen.safeAreaInsets.top))
-            // Flush against the left edge of the physical notch (exact fit, zero overflow)
-            xPos = leftArea.maxX - Self.panelWidth + 4
+            overlap = Self.notchOverlap
+            // Tuck 16pt behind the physical notch so its ~10pt curved bottom corner is 100% flush with zero gap
+            xPos = leftArea.maxX - Self.panelWidth + overlap
         } else {
             notchH = 26
-            xPos = sFrame.midX - Self.panelWidth - 16
+            overlap = 0
+            xPos = sFrame.midX - Self.visibleWidth - 16
         }
 
-        let targetFrame = NSRect(x: xPos, y: sFrame.maxY - notchH, width: Self.panelWidth, height: notchH)
+        let targetWidth = Self.visibleWidth + overlap
+        let targetFrame = NSRect(x: xPos, y: sFrame.maxY - notchH, width: targetWidth, height: notchH)
         if panel.frame != targetFrame {
             panel.setFrame(targetFrame, display: false)
         }
@@ -124,7 +130,7 @@ final class DictationNotchHUD {
         if wingView.frame != localBounds {
             wingView.frame = localBounds
         }
-        wingView.layoutWing(size: targetFrame.size)
+        wingView.layoutWing(size: targetFrame.size, notchOverlap: overlap)
     }
 }
 
@@ -232,24 +238,24 @@ private final class LeftAsciiWingView: NSView {
     }
 
     /// Always uses `bounds` + `position` (NEVER `.frame`) so animations/transforms can never drift.
-    func layoutWing(size: CGSize) {
+    func layoutWing(size: CGSize, notchOverlap: CGFloat = 16) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
 
         let w = size.width
         let h = size.height
+        let visibleW = max(60, w - notchOverlap)
         container.bounds = CGRect(x: 0, y: 0, width: w, height: h)
         container.position = CGPoint(x: w * 0.5, y: h * 0.5)
 
-        let wingRect = CGRect(x: 0.5, y: 0.5, width: w - 0.5, height: h - 0.5)
-        let path = Self.leftWingPath(in: wingRect, radius: 10)
-        bgLayer.path = path
-        rimLayer.path = path
+        let fullRect = CGRect(x: 0, y: 0, width: w, height: h)
+        bgLayer.path = Self.leftWingFillPath(in: fullRect, radius: 10)
+        rimLayer.path = Self.leftWingRimPath(in: fullRect, radius: 10, inset: 0.375)
 
         let cy = h * 0.5
-        glyphLayer.frame = CGRect(x: 8, y: cy - 7.5, width: 14, height: 15)
-        textLayer.frame = CGRect(x: 24, y: cy - 7.0, width: 40, height: 14)
-        waveLayer.frame = CGRect(x: w - 44, y: cy - 7.0, width: 34, height: 14)
+        glyphLayer.frame = CGRect(x: 9, y: cy - 7.5, width: 14, height: 15)
+        textLayer.frame = CGRect(x: 25, y: cy - 7.0, width: 40, height: 14)
+        waveLayer.frame = CGRect(x: visibleW - 40, y: cy - 7.0, width: 34, height: 14)
 
         CATransaction.commit()
     }
@@ -331,8 +337,8 @@ private final class LeftAsciiWingView: NSView {
         }
     }
 
-    /// Flat top & right edge (merging into the black physical notch), crisp rounded bottom-left.
-    private static func leftWingPath(in r: CGRect, radius: CGFloat) -> CGPath {
+    /// Flat top & right edge (tucked deep under the black physical notch), crisp rounded bottom-left.
+    private static func leftWingFillPath(in r: CGRect, radius: CGFloat) -> CGPath {
         let cr = min(radius, r.height * 0.5, r.width * 0.5)
         let p = CGMutablePath()
         p.move(to: CGPoint(x: r.minX, y: r.maxY))
@@ -341,6 +347,20 @@ private final class LeftAsciiWingView: NSView {
         p.addLine(to: CGPoint(x: r.minX + cr, y: r.minY))
         p.addQuadCurve(to: CGPoint(x: r.minX, y: r.minY + cr), control: CGPoint(x: r.minX, y: r.minY))
         p.closeSubpath()
+        return p
+    }
+
+    /// Open hairline stroke along ONLY the outer-left and bottom edges (zero seam line against the notch).
+    private static func leftWingRimPath(in r: CGRect, radius: CGFloat, inset: CGFloat) -> CGPath {
+        let cr = min(radius, r.height * 0.5, r.width * 0.5)
+        let p = CGMutablePath()
+        p.move(to: CGPoint(x: r.minX + inset, y: r.maxY))
+        p.addLine(to: CGPoint(x: r.minX + inset, y: r.minY + cr))
+        p.addQuadCurve(
+            to: CGPoint(x: r.minX + cr, y: r.minY + inset),
+            control: CGPoint(x: r.minX + inset, y: r.minY + inset)
+        )
+        p.addLine(to: CGPoint(x: r.maxX, y: r.minY + inset))
         return p
     }
 }

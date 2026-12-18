@@ -138,8 +138,11 @@ final class AppState: ObservableObject {
             Task { @MainActor in self?.refreshPermissions() }
         }
 
-        // Like the old script: opening the app starts listening.
-        start()
+        // Like the old script: opening the app starts listening (deferred off @StateObject init
+        // so secondary NSPanel/NSHostingView creation never nests inside SwiftUI's initial graph pass).
+        DispatchQueue.main.async { [weak self] in
+            self?.start()
+        }
     }
 
     // MARK: - Controls

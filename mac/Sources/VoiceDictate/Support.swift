@@ -131,8 +131,8 @@ struct DictationSettings: Equatable {
     var voiceLockThreshold: Float = SpeakerVerifier.defaultThreshold
     var voiceLockThresholdCustomized = false
     var customVoiceLockThreshold: Float? { voiceLockThresholdCustomized ? voiceLockThreshold : nil }
-    var duckMusic = true              // smoothly lower Spotify / Apple Music / Chrome while speaking
-    var duckPercent = 56              // matches Mac Jarvis perceptual slider (56%)
+    var duckMusic = false             // disabled: keep Spotify / Apple Music / Chrome at full volume while dictating
+    var duckPercent = 56              // retained for settings schema compatibility
     var showNotchIndicator = true     // ethereal floating left-notch wing across full-screen Spaces
 
     static let models = ["gpt-live-transcribe", "gpt-transcribe", "gpt-4o-mini-transcribe"]

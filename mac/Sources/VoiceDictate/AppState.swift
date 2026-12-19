@@ -37,7 +37,6 @@ final class AppState: ObservableObject {
     @Published var voiceLockSamples = 0
     @Published var voiceLockModelReady = false
     @Published var lastRejectedAt: Date?
-    @Published var duckMusicEnabled = DictationSettings.load().duckMusic
     @Published var isEnrollingVoice = false
     @Published var enrollCollected = 0
     @Published var enrollTarget = 3
@@ -49,9 +48,7 @@ final class AppState: ObservableObject {
     private var engine: DictationEngine?
     private let paster = Paster()
     private let micKey = MicKeyMonitor()
-    private let ducker = MusicDucker()
     private let notchHUD = DictationNotchHUD()
-    private var duckRestoreWork: DispatchWorkItem?
     private var fallbackNoticeWork: DispatchWorkItem?
     private var verifiedSpeaking = false
     private var settings = DictationSettings.load()
@@ -86,7 +83,6 @@ final class AppState: ObservableObject {
         engine.onVerifiedSpeaking = { [weak self] isVerifiedSpeaking in
             guard let self else { return }
             self.verifiedSpeaking = isVerifiedSpeaking
-            self.handleSpeakingForDucking(isVerifiedSpeaking)
             self.syncNotchHUD()
         }
         engine.onTranscript = { [weak self] text, latency in self?.deliver(text, latency) }
@@ -118,7 +114,6 @@ final class AppState: ObservableObject {
         }
         self.engine = engine
 
-        ducker.configure(enabled: settings.duckMusic, duckPercent: settings.duckPercent)
         engine.speaker.prepare { [weak self] st in
             self?.applyVoiceLockStatus(st)
         }
@@ -133,7 +128,6 @@ final class AppState: ObservableObject {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.notchHUD.hideImmediately()
-                self?.ducker.restoreSync()
             }
         }
         NotificationCenter.default.addObserver(
@@ -222,10 +216,7 @@ final class AppState: ObservableObject {
         fallbackNoticeWork?.cancel()
         fallbackNoticeWork = nil
         iphoneFallbackNotice = false
-        duckRestoreWork?.cancel()
-        duckRestoreWork = nil
         engine?.stop()
-        ducker.restore()
         syncNotchHUD()
         NSSound(named: "Pop")?.play()
     }
@@ -276,36 +267,9 @@ final class AppState: ObservableObject {
         }
     }
 
-    private func handleSpeakingForDucking(_ isSpeaking: Bool) {
-        guard settings.duckMusic else { return }
-        if isSpeaking {
-            duckRestoreWork?.cancel()
-            duckRestoreWork = nil
-            ducker.duck()
-        } else {
-            scheduleDuckRestore(delay: 2.2)
-        }
-    }
-
-    private func scheduleDuckRestore(delay: TimeInterval) {
-        duckRestoreWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, !self.verifiedSpeaking else { return }
-            self.ducker.restore()
-        }
-        duckRestoreWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
-    }
-
     func toggleVoiceLock() {
         let next = !voiceLockEnabled
         UserDefaults.standard.set(next, forKey: DictationSettings.Key.voiceLock)
-        settingsChanged()
-    }
-
-    func toggleDuckMusic() {
-        let next = !duckMusicEnabled
-        UserDefaults.standard.set(next, forKey: DictationSettings.Key.duckMusic)
         settingsChanged()
     }
 
@@ -364,13 +328,6 @@ final class AppState: ObservableObject {
         settings = new
         usesOpenAI = new.engine == "openai"
         voiceLockEnabled = new.voiceLock
-        duckMusicEnabled = new.duckMusic
-        ducker.configure(enabled: new.duckMusic, duckPercent: new.duckPercent)
-        if !new.duckMusic {
-            duckRestoreWork?.cancel()
-            duckRestoreWork = nil
-            ducker.restore()
-        }
         engine?.update(settings: new, apiKey: apiKey ?? "")
         engine?.speaker.getStatus { [weak self] st in
             self?.applyVoiceLockStatus(st)

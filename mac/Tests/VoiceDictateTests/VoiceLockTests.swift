@@ -16,6 +16,7 @@ final class VoiceLockTests: XCTestCase {
         XCTAssertEqual(s.voiceLockThreshold, 0.42, accuracy: 0.0001)
         XCTAssertFalse(s.voiceLockThresholdCustomized)
         XCTAssertNil(s.customVoiceLockThreshold)
+        XCTAssertFalse(s.duckMusic)
     }
 
     func testCustomVoiceLockThresholdPreservedAndClamped() {

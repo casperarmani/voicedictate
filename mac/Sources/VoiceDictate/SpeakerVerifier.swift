@@ -69,7 +69,7 @@ final class SpeakerVerifier: @unchecked Sendable {
         }
     }
 
-    /// Threshold for fast mid-utterance ducking probes (stage 1 at ~448 ms, stage 2 at ~896 ms).
+    /// Threshold for fast mid-utterance verified-speaking probes (stage 1 at ~448 ms, stage 2 at ~896 ms).
     static func earlyProbeThreshold(
         stage: Int,
         micSource: MicSource = .standard,
@@ -271,7 +271,7 @@ final class SpeakerVerifier: @unchecked Sendable {
         }
     }
 
-    /// Fast mid-utterance probe for voice-verified music ducking.
+    /// Fast mid-utterance probe for voice-verified speaking feedback (notch HUD).
     func verifyEarlyProbe(
         _ samples: [Float],
         stage: Int,

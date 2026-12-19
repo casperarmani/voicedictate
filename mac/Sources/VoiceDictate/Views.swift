@@ -41,9 +41,6 @@ struct MenuContent: View {
         Button(state.voiceLockEnabled
                ? "✓ Voice Lock (Only My Voice)"
                : "Voice Lock (Off)") { state.toggleVoiceLock() }
-        Button(state.duckMusicEnabled
-               ? "✓ Duck Music While Speaking"
-               : "Duck Music (Off)") { state.toggleDuckMusic() }
         Divider()
         Button("Open Voice Dictate") {
             openWindow(id: "main")
@@ -132,11 +129,6 @@ struct MainView: View {
                               systemImage: recentReject ? "person.crop.circle.badge.xmark" : "person.wave.2.fill")
                             .font(.caption.weight(.medium))
                             .foregroundStyle(recentReject ? .orange : .green)
-                    }
-                    if state.duckMusicEnabled {
-                        Label("Auto-duck", systemImage: "speaker.wave.1.fill")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.secondary)
                     }
                 }
             }
@@ -260,8 +252,6 @@ struct SettingsView: View {
     @AppStorage(K.preferBuiltInMic) private var builtIn = d.preferBuiltInMic
     @AppStorage(K.voiceLock) private var voiceLock = d.voiceLock
     @AppStorage(K.voiceLockThreshold) private var voiceLockThreshold = Double(d.voiceLockThreshold)
-    @AppStorage(K.duckMusic) private var duckMusic = d.duckMusic
-    @AppStorage(K.duckPercent) private var duckPercent = d.duckPercent
     @AppStorage(K.showNotchIndicator) private var showNotchIndicator = d.showNotchIndicator
 
     var body: some View {
@@ -310,17 +300,6 @@ struct SettingsView: View {
                         state.toggleVoiceEnrollment()
                     }
                     .controlSize(.small)
-                }
-            }
-            Toggle("Duck Spotify / Music / YouTube while speaking", isOn: $duckMusic)
-            if duckMusic {
-                HStack {
-                    Text("Music level while dictating")
-                    Slider(value: Binding(
-                        get: { Double(duckPercent) },
-                        set: { duckPercent = Int($0.rounded()) }
-                    ), in: 15...80, step: 5)
-                    Text("\(duckPercent)%").monospacedDigit().frame(width: 38)
                 }
             }
             if engine == "openai" {

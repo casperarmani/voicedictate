@@ -37,5 +37,11 @@ let package = Package(
                 ]),
             ]
         ),
+        .testTarget(
+            name: "VoiceDictateTests",
+            dependencies: ["VoiceDictate"],
+            path: "Tests/VoiceDictateTests",
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
     ]
 )

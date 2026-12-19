@@ -125,7 +125,12 @@ struct DictationSettings: Equatable {
     // speech detector already keeps background noise from being sent, so it's off by default.
     var noiseReduction = "off"        // auto, far_field, near_field, off
     var voiceLock = true              // CAM++ speaker verification (only paste my voice)
-    var voiceLockThreshold: Float = 0.48 // cosine similarity threshold (0.35..0.65)
+    /// Matches Jarvis (`neon-jarvis` / `voiceprint.json`) default threshold (0.42).
+    /// When `voiceLockThresholdCustomized` is false, `SpeakerVerifier` directly honors
+    /// `voiceprint.json`'s `threshold` and `shortThreshold` (0.42 / 0.32).
+    var voiceLockThreshold: Float = SpeakerVerifier.defaultThreshold
+    var voiceLockThresholdCustomized = false
+    var customVoiceLockThreshold: Float? { voiceLockThresholdCustomized ? voiceLockThreshold : nil }
     var duckMusic = true              // smoothly lower Spotify / Apple Music / Chrome while speaking
     var duckPercent = 56              // matches Mac Jarvis perceptual slider (56%)
     var showNotchIndicator = true     // ethereal floating left-notch wing across full-screen Spaces
@@ -162,7 +167,10 @@ struct DictationSettings: Equatable {
         if d.object(forKey: Key.preferBuiltInMic) != nil { s.preferBuiltInMic = d.bool(forKey: Key.preferBuiltInMic) }
         if let v = d.string(forKey: Key.noiseReduction) { s.noiseReduction = v }
         if d.object(forKey: Key.voiceLock) != nil { s.voiceLock = d.bool(forKey: Key.voiceLock) }
-        if d.object(forKey: Key.voiceLockThreshold) != nil { s.voiceLockThreshold = d.float(forKey: Key.voiceLockThreshold) }
+        if d.object(forKey: Key.voiceLockThreshold) != nil {
+            s.voiceLockThreshold = d.float(forKey: Key.voiceLockThreshold)
+            s.voiceLockThresholdCustomized = true
+        }
         if d.object(forKey: Key.duckMusic) != nil { s.duckMusic = d.bool(forKey: Key.duckMusic) }
         if d.object(forKey: Key.duckPercent) != nil { s.duckPercent = d.integer(forKey: Key.duckPercent) }
         if d.object(forKey: Key.showNotchIndicator) != nil { s.showNotchIndicator = d.bool(forKey: Key.showNotchIndicator) }

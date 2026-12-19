@@ -10,6 +10,11 @@ struct TranscriptEntry: Identifiable {
     let date = Date()
 }
 
+enum MicKeyRoute: Equatable, Sendable {
+    case start(MicSource)
+    case stop
+}
+
 @MainActor
 final class AppState: ObservableObject {
     @Published var status: EngineStatus = .stopped
@@ -36,6 +41,10 @@ final class AppState: ObservableObject {
     @Published var isEnrollingVoice = false
     @Published var enrollCollected = 0
     @Published var enrollTarget = 3
+    @Published var activeMicSource: MicSource = .standard
+    @Published var activeMicName = ""
+    @Published var iphoneFallbackNotice = false
+    var usingIPhoneMic: Bool { wantsListening && activeMicSource == .iphone }
 
     private var engine: DictationEngine?
     private let paster = Paster()
@@ -43,6 +52,7 @@ final class AppState: ObservableObject {
     private let ducker = MusicDucker()
     private let notchHUD = DictationNotchHUD()
     private var duckRestoreWork: DispatchWorkItem?
+    private var fallbackNoticeWork: DispatchWorkItem?
     private var verifiedSpeaking = false
     private var settings = DictationSettings.load()
     private var pollTimer: Timer?
@@ -50,7 +60,7 @@ final class AppState: ObservableObject {
     private var apiKey: String?
 
     init() {
-        micKey.onPress = { [weak self] in self?.toggle() }
+        micKey.onPress = { [weak self] action in self?.handleMicKey(action) }
 
         // build.sh passes the key from .env at launch; keep a copy in the Keychain so later
         // launches (Dock, login) have it. Items the app writes itself never prompt.
@@ -80,6 +90,7 @@ final class AppState: ObservableObject {
             self.syncNotchHUD()
         }
         engine.onTranscript = { [weak self] text, latency in self?.deliver(text, latency) }
+        engine.onMicInfo = { [weak self] info in self?.applyMicInfo(info) }
         engine.onSpeakerRejected = { [weak self] _, _ in
             guard let self else { return }
             let stamp = Date()
@@ -147,23 +158,42 @@ final class AppState: ObservableObject {
 
     // MARK: - Controls
 
-    func toggle() { wantsListening ? stop() : start() }
+    nonisolated static func routeMicKey(_ action: MicKeyAction, isListening: Bool) -> MicKeyRoute {
+        if isListening { return .stop }
+        switch action {
+        case .standard: return .start(.standard)
+        case .iphone: return .start(.iphone)
+        }
+    }
 
-    func start() {
+    func handleMicKey(_ action: MicKeyAction) {
+        switch Self.routeMicKey(action, isListening: wantsListening) {
+        case .stop: stop()
+        case .start(let source): start(source: source)
+        }
+    }
+
+    func toggle() { wantsListening ? stop() : start(source: .standard) }
+
+    func start(source: MicSource = .standard) {
         guard let engine else { return }
         guard !needsAPIKey else { wantsListening = false; return }
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .authorized:
             micGranted = true
             wantsListening = true
-            engine.start()
+            activeMicSource = source
+            fallbackNoticeWork?.cancel()
+            fallbackNoticeWork = nil
+            iphoneFallbackNotice = false
+            engine.start(micSource: source)
             syncNotchHUD()
             NSSound(named: "Pop")?.play()
         case .notDetermined:
             AVCaptureDevice.requestAccess(for: .audio) { granted in
                 Task { @MainActor in
                     self.micGranted = granted
-                    if granted { self.start() }
+                    if granted { self.start(source: source) }
                 }
             }
         default:
@@ -172,9 +202,26 @@ final class AppState: ObservableObject {
         }
     }
 
+    func switchMic(to source: MicSource) {
+        if !wantsListening {
+            start(source: source)
+            return
+        }
+        activeMicSource = source
+        fallbackNoticeWork?.cancel()
+        fallbackNoticeWork = nil
+        iphoneFallbackNotice = false
+        engine?.switchMic(to: source)
+        syncNotchHUD()
+    }
+
     func stop() {
         wantsListening = false
         verifiedSpeaking = false
+        activeMicSource = .standard
+        fallbackNoticeWork?.cancel()
+        fallbackNoticeWork = nil
+        iphoneFallbackNotice = false
         duckRestoreWork?.cancel()
         duckRestoreWork = nil
         engine?.stop()
@@ -183,10 +230,37 @@ final class AppState: ObservableObject {
         NSSound(named: "Pop")?.play()
     }
 
+    private func applyMicInfo(_ info: ActiveMicInfo) {
+        guard wantsListening else { return }
+        activeMicSource = info.actual
+        activeMicName = info.deviceName
+        fallbackNoticeWork?.cancel()
+        fallbackNoticeWork = nil
+        if info.fellBackFromIPhone {
+            iphoneFallbackNotice = true
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.iphoneFallbackNotice = false
+                self.syncNotchHUD()
+            }
+            fallbackNoticeWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: work)
+        } else {
+            iphoneFallbackNotice = false
+        }
+        syncNotchHUD()
+    }
+
     private func syncNotchHUD() {
         let show = settings.showNotchIndicator && wantsListening
         let rejected = lastRejectedAt != nil
-        notchHUD.update(visible: show, speaking: verifiedSpeaking || (speaking && !settings.voiceLock), rejected: rejected)
+        notchHUD.update(
+            visible: show,
+            speaking: verifiedSpeaking || (speaking && !settings.voiceLock),
+            rejected: rejected,
+            isIPhone: usingIPhoneMic,
+            fallbackNotice: iphoneFallbackNotice
+        )
     }
 
     func toggleVoiceEnrollment() {

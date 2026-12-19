@@ -26,7 +26,17 @@ struct MenuContent: View {
 
     var body: some View {
         Text(statusTitle(state))
-        Button(state.wantsListening ? "Pause Listening" : "Start Listening") { state.toggle() }
+        if state.wantsListening {
+            Button("Pause Listening") { state.stop() }
+            Button(state.usingIPhoneMic
+                   ? "Switch to Mac Mic"
+                   : "Switch to iPhone Mic (⌘F5)") {
+                state.switchMic(to: state.usingIPhoneMic ? .standard : .iphone)
+            }
+        } else {
+            Button("Start Listening (F5)") { state.start(source: .standard) }
+            Button("Start with iPhone Mic (⌘F5)") { state.start(source: .iphone) }
+        }
         Divider()
         Button(state.voiceLockEnabled
                ? "✓ Voice Lock (Only My Voice)"
@@ -51,7 +61,11 @@ struct MenuContent: View {
     case .stopped: return "Paused"
     case .connecting: return "Connecting…"
     case .loadingModel: return "Loading speech model…"
-    case .listening: return state.speaking ? "Hearing you…" : "Listening"
+    case .listening:
+        let base = state.speaking ? "Hearing you…" : "Listening"
+        if state.usingIPhoneMic { return "\(base) (iPhone)" }
+        if state.iphoneFallbackNotice { return "\(base) (Mac — iPhone unavailable)" }
+        return base
     case .reconnecting: return "Reconnecting…"
     case .error(let e): return e
     }
@@ -100,9 +114,18 @@ struct MainView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(statusTitle(state)).font(.title2.weight(.semibold)).lineLimit(2)
                 Text(state.wantsListening ? "Speak anywhere — text is typed where your cursor is."
-                                          : "Press F5 or the button to start.")
+                                          : "Press F5 to start, or ⌘F5 for iPhone mic.")
                     .font(.callout).foregroundStyle(.secondary)
                 HStack(spacing: 8) {
+                    if state.usingIPhoneMic {
+                        Label(state.activeMicName.isEmpty ? "iPhone Mic" : state.activeMicName, systemImage: "iphone")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.cyan)
+                    } else if state.wantsListening && state.iphoneFallbackNotice {
+                        Label("iPhone unavailable — Mac mic", systemImage: "iphone.slash")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.orange)
+                    }
                     if state.voiceLockEnabled && state.voiceLockEnrolled && state.voiceLockModelReady {
                         let recentReject = state.lastRejectedAt.map { Date().timeIntervalSince($0) < 3.0 } ?? false
                         Label(recentReject ? "Ignored other voice" : "Voice Lock (\(state.voiceLockSamples))",
@@ -272,7 +295,7 @@ struct SettingsView: View {
             if voiceLock {
                 HStack {
                     Text("Voice Lock strictness")
-                    Slider(value: $voiceLockThreshold, in: 0.35...0.65, step: 0.02)
+                    Slider(value: $voiceLockThreshold, in: 0.30...0.65, step: 0.02)
                     Text(String(format: "%.2f", voiceLockThreshold)).monospacedDigit().frame(width: 38)
                 }
                 HStack {

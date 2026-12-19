@@ -41,6 +41,7 @@ final class DictationEngine {
     var onVerifiedSpeaking: ((Bool) -> Void)?         // fires ONLY once CAM++ confirms it's your voice (or raw VAD if Voice Lock off)
     var onSpeakerRejected: ((Float, Float) -> Void)? // score, threshold
     var onEnrollProgress: ((Int, Int, Bool) -> Void)? // collected, target, done
+    var onMicInfo: ((ActiveMicInfo) -> Void)?
 
     private var enrollingSamplesRemaining = 0
     private var enrollingTarget = 3
@@ -70,7 +71,10 @@ final class DictationEngine {
 
     // Self-healing: restart the mic if it goes quiet, and report if the engine queue hangs.
     static let audioStallSec = 3.0              // no samples at all for this long -> restart mic
+    static let iphoneStartupStallSec = 6.0      // Continuity wireless handshake grace before falling back
     static let engineStallSec = 5.0             // engine queue unresponsive this long -> log it
+    private var requestedMicSource: MicSource = .standard
+    private var receivedAudioInCurrentCapture = false
     private var lastAudioAt = 0.0
     private var lastBadAudioWarn = -Double.infinity
     private let beatLock = NSLock()
@@ -90,8 +94,10 @@ final class DictationEngine {
     // Utterances
     private final class Utterance {
         let seq: Int
+        let micSource: MicSource
         var audio = Data()              // 24 kHz PCM16, for OpenAI (and replay)
-        var samples: [Float] = []       // 16 kHz float, for the local model + CAM++ voice lock
+        var samples: [Float] = []       // 16 kHz float (with pre-roll + tail), for Parakeet STT
+        var voicedSamples: [Float] = [] // 16 kHz pure VAD-voiced speech (stripped of pre-roll/tail silence), for CAM++
         var speechMs: Int = 0
         var lastAudioAt = now()
         var committedAt: Double?
@@ -100,7 +106,10 @@ final class DictationEngine {
         var commitEventId: String?
         var transcript: String?
         var failed = false
-        init(seq: Int) { self.seq = seq }
+        init(seq: Int, micSource: MicSource) {
+            self.seq = seq
+            self.micSource = micSource
+        }
     }
     private var nextSeq = 1
     private var current: Utterance?
@@ -168,7 +177,8 @@ final class DictationEngine {
 
     // MARK: - Public controls (thread-safe)
 
-    func start() { queue.async { self.startLocked() } }
+    func start(micSource: MicSource = .standard) { queue.async { self.startLocked(micSource: micSource) } }
+    func switchMic(to source: MicSource) { queue.async { self.switchMicLocked(to: source) } }
     func stop() { queue.async { self.stopLocked() } }
 
     func beginVoiceEnrollment(targetSamples: Int = 3) {
@@ -199,7 +209,9 @@ final class DictationEngine {
             self.apiKey = key
             if keyChanged { self.fatal = false }
             if new.sessionDiffers(from: old) || keyChanged { self.configError = nil }
-            if new.preferBuiltInMic != old.preferBuiltInMic { self.restartCapture(reason: "mic setting changed") }
+            if new.preferBuiltInMic != old.preferBuiltInMic && !self.capture.activeMicInfo.isIPhone {
+                self.restartCapture(reason: "mic setting changed")
+            }
             if new.engine != old.engine {
                 Log.info("Transcription engine: \(new.engine == "local" ? "on this Mac (Parakeet)" : "OpenAI")")
                 if self.useLocal {
@@ -246,9 +258,11 @@ final class DictationEngine {
 
     // MARK: - Start / stop
 
-    private func startLocked() {
+    private func startLocked(micSource: MicSource = .standard) {
         guard !listening else { return }
         listening = true
+        requestedMicSource = micSource
+        receivedAudioInCurrentCapture = false
         fatal = false
         residual.removeAll()
         preroll.removeAll()
@@ -265,7 +279,9 @@ final class DictationEngine {
         speaker.prepare()
         if captureEnabled {
             do {
-                try capture.start(preferBuiltIn: settings.preferBuiltInMic)
+                try capture.start(source: micSource, preferBuiltIn: settings.preferBuiltInMic)
+                let info = capture.activeMicInfo
+                main { self.onMicInfo?(info) }
             } catch {
                 Log.error("[Audio] Could not start microphone: \(error.localizedDescription)")
                 listening = false
@@ -274,13 +290,27 @@ final class DictationEngine {
             }
         }
         if useLocal {
-            Log.info("Listening (on this Mac: Parakeet, silence \(settings.silenceMs) ms)")
+            Log.info("Listening (on this Mac: Parakeet, mic \(capture.activeMicInfo.actual.label), silence \(settings.silenceMs) ms)")
             local.prepare()
         } else {
-            Log.info("Listening (OpenAI \(settings.model), delay \(settings.delay), silence \(settings.silenceMs) ms)")
+            Log.info("Listening (OpenAI \(settings.model), mic \(capture.activeMicInfo.actual.label), delay \(settings.delay), silence \(settings.silenceMs) ms)")
         }
         ensureConnected()
         refreshStatus()
+    }
+
+    private func switchMicLocked(to source: MicSource) {
+        if !listening {
+            startLocked(micSource: source)
+            return
+        }
+        requestedMicSource = source
+        if captureEnabled && capture.isRunning && capture.activeMicInfo.actual == source && capture.activeMicInfo.requested == source {
+            let info = capture.activeMicInfo
+            main { self.onMicInfo?(info) }
+            return
+        }
+        restartCapture(reason: "mic switched to \(source.label)")
     }
 
     private func stopLocked() {
@@ -312,7 +342,7 @@ final class DictationEngine {
         refreshStatus()
     }
 
-    private func restartCapture(reason: String, isRetry: Bool = false) {
+    private func restartCapture(reason: String, isRetry: Bool = false, fallbackIPhoneToStandard: Bool = false) {
         guard listening, captureEnabled else { return }
         if restartPending && !isRetry { return }  // a retry chain is already running
         restartPending = false
@@ -321,11 +351,18 @@ final class DictationEngine {
         residual.removeAll()
         resampler.reset()
         vad.reset()
+        receivedAudioInCurrentCapture = false
         lastAudioAt = now()
         let wasBuiltIn = capture.isBuiltIn
         do {
-            try capture.start(preferBuiltIn: settings.preferBuiltInMic)
+            if fallbackIPhoneToStandard {
+                try capture.startFallbackToStandard(preferBuiltIn: settings.preferBuiltInMic)
+            } else {
+                try capture.start(source: requestedMicSource, preferBuiltIn: settings.preferBuiltInMic)
+            }
             micError = nil
+            let info = capture.activeMicInfo
+            main { self.onMicInfo?(info) }
             refreshStatus()
             // Noise reduction "auto" depends on the mic type; re-apply it if that changed.
             if settings.noiseReduction == "auto", capture.isBuiltIn != wasBuiltIn, conn != nil {
@@ -348,6 +385,7 @@ final class DictationEngine {
 
     private func ingest(_ samples: [Float], rate: Double) {
         guard listening else { return }
+        receivedAudioInCurrentCapture = true
         lastAudioAt = now()
         var samples = samples
         if samples.contains(where: { !$0.isFinite }) {
@@ -391,9 +429,12 @@ final class DictationEngine {
                 silenceChunks = 0
                 currentUtteranceVerified = false
                 earlyVerifyStage = 0
-                let u = Utterance(seq: nextSeq)
+                let u = Utterance(seq: nextSeq, micSource: capture.activeMicInfo.actual)
                 nextSeq += 1
                 current = u
+                // Keep only 1 lead-in chunk (32 ms) + the onset chunk for CAM++ so 500 ms of
+                // pre-roll silence/music never dilutes Kaldi Fbank CMVN on short utterances.
+                u.voicedSamples = SpeakerVerifier.voicedLeadIn(from: preroll.map(\.raw), maxLeadInChunks: 1)
                 for d in preroll { appendAudio(d.pcm, raw: d.raw) }
                 preroll.removeAll()
                 lastSpeechAt = now()
@@ -415,9 +456,9 @@ final class DictationEngine {
             silenceChunks = 0
             speechChunks += 1
             lastSpeechAt = now()
-            // Pure-speech mid-utterance CAM++ probes (stripping the 500ms pre-roll music!)
-            // Stage 1 at 448ms (14 chunks) and Stage 2 retry at 896ms (28 chunks) so Spotify
-            // lowers consistently on YOUR voice every single time while ignoring background audio!
+            current?.voicedSamples.append(contentsOf: chunk)
+            // Pure-speech mid-utterance CAM++ probes (using `voicedSamples`, already stripped of
+            // 500 ms pre-roll & pauses). Stage 1 at 448 ms (14 chunks), Stage 2 at 896 ms (28 chunks).
             if settings.voiceLock,
                !currentUtteranceVerified,
                let u = current,
@@ -425,14 +466,17 @@ final class DictationEngine {
                 let stage = speechChunks == 14 ? 1 : 2
                 earlyVerifyStage = stage
                 let seq = u.seq
-                let speechSampleCount = min(u.samples.count, speechChunks * 512)
-                let probeSamples = Array(u.samples.suffix(speechSampleCount))
-                let earlyThresh: Float = stage == 1
-                    ? max(0.32, settings.voiceLockThreshold - 0.14)
-                    : max(0.36, settings.voiceLockThreshold - 0.10)
+                let micSource = u.micSource
+                let probeSamples = u.voicedSamples
+                let customThresh = settings.customVoiceLockThreshold
                 Task.detached(priority: .userInitiated) { [weak self] in
                     guard let self else { return }
-                    let res = await self.speaker.verify(probeSamples, speechMs: 1000, customThreshold: earlyThresh)
+                    let res = await self.speaker.verifyEarlyProbe(
+                        probeSamples,
+                        stage: stage,
+                        micSource: micSource,
+                        customThreshold: customThresh
+                    )
                     self.queue.async {
                         guard self.inSpeech, self.current?.seq == seq, !self.currentUtteranceVerified, res.accepted else { return }
                         self.currentUtteranceVerified = true
@@ -499,17 +543,20 @@ final class DictationEngine {
         guard !localInFlight.contains(u.seq) else { return }
         localInFlight.insert(u.seq)
         let samples = u.samples
+        let voiceSamples = u.voicedSamples.isEmpty ? u.samples : u.voicedSamples
         let speechMs = u.speechMs
+        let micSource = u.micSource
         let voiceLockEnabled = settings.voiceLock
-        let voiceThreshold = settings.voiceLockThreshold
+        let customVoiceThreshold = settings.customVoiceLockThreshold
         let isEnrolling = enrollingSamplesRemaining > 0
 
         // During Mac voice enrollment, capture sample into shared voiceprint.json instead of pasting
         if isEnrolling {
+            let enrollSource = micSource == .iphone ? "voicedictate-iphone" : "voicedictate-mac"
             Task.detached(priority: .userInitiated) { [weak self] in
                 guard let self else { return }
                 let status = speechMs >= 450
-                    ? await self.speaker.addEnrollmentSample(samples, source: "voicedictate-mac")
+                    ? await self.speaker.addEnrollmentSample(voiceSamples, source: enrollSource)
                     : nil
                 self.queue.async {
                     self.localInFlight.remove(u.seq)
@@ -520,7 +567,7 @@ final class DictationEngine {
                         let done = self.enrollingSamplesRemaining == 0
                         let collected = self.enrollingCollected
                         let target = self.enrollingTarget
-                        Log.info("[VoiceLock] Enrolled Mac sample \(collected)/\(target)")
+                        Log.info("[VoiceLock] Enrolled \(enrollSource) sample \(collected)/\(target)")
                         self.main { self.onEnrollProgress?(collected, target, done) }
                     }
                     self.flush()
@@ -536,7 +583,12 @@ final class DictationEngine {
                 catch { return .failure(error) }
             }()
             async let verifyTask: SpeakerVerifier.VerifyResult? = voiceLockEnabled
-                ? await self.speaker.verify(samples, speechMs: speechMs, customThreshold: voiceThreshold)
+                ? await self.speaker.verify(
+                    voiceSamples,
+                    speechMs: speechMs,
+                    micSource: micSource,
+                    customThreshold: customVoiceThreshold
+                )
                 : nil
 
             let result = await transcriptTask
@@ -548,14 +600,14 @@ final class DictationEngine {
                 case .success(let text):
                     let tidy = LocalTranscriber.tidy(text)
                     if let v = verify, !v.accepted {
-                        Log.info(String(format: "[VoiceLock] Rejected other voice (score=%.3f < %.2f, %d ms): \"%@\"",
-                                        v.score, v.threshold, speechMs, String(tidy.prefix(64))))
+                        Log.info(String(format: "[VoiceLock] Rejected other voice (score=%.3f < %.2f, %d ms, mic=%@): \"%@\"",
+                                        v.score, v.threshold, speechMs, micSource.label, String(tidy.prefix(64))))
                         u.transcript = ""
                         self.main { self.onSpeakerRejected?(v.score, v.threshold) }
                     } else {
                         if let v = verify, v.enrolled && v.modelReady {
-                            Log.debug(String(format: "[VoiceLock] Accepted (score=%.3f >= %.2f, %d ms)",
-                                             v.score, v.threshold, speechMs))
+                            Log.debug(String(format: "[VoiceLock] Accepted (score=%.3f >= %.2f, %d ms, mic=%@)",
+                                             v.score, v.threshold, speechMs, micSource.label))
                         }
                         u.transcript = tidy
                     }
@@ -866,9 +918,18 @@ final class DictationEngine {
 
     private func tick() {
         beatLock.withLock { lastBeat = now() }
-        if listening && captureEnabled && !restartPending && t(lastAudioAt) > Self.audioStallSec {
-            Log.warn(String(format: "[Audio] No audio from the microphone for %.0f s; restarting it", t(lastAudioAt)))
-            restartCapture(reason: "no audio")
+        if listening && captureEnabled && !restartPending {
+            let waitingIPhoneHandshake = capture.activeMicInfo.isIPhone && !receivedAudioInCurrentCapture
+            let stallLimit = waitingIPhoneHandshake ? Self.iphoneStartupStallSec : Self.audioStallSec
+            if t(lastAudioAt) > stallLimit {
+                if waitingIPhoneHandshake {
+                    Log.warn(String(format: "[Audio] No audio from iPhone mic after %.0f s; falling back to Mac mic", t(lastAudioAt)))
+                    restartCapture(reason: "iPhone mic no audio", fallbackIPhoneToStandard: true)
+                } else {
+                    Log.warn(String(format: "[Audio] No audio from the microphone for %.0f s; restarting it", t(lastAudioAt)))
+                    restartCapture(reason: "no audio")
+                }
+            }
         }
         logLevelsIfDue()
         flush()

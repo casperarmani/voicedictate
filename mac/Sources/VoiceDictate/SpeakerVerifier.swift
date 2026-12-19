@@ -40,6 +40,72 @@ final class SpeakerVerifier: @unchecked Sendable {
     static let defaultThreshold: Float = 0.42
     static let defaultShortThreshold: Float = 0.32
     static let maxSamples = 8
+    static let shortSpeechCutoffMs = 750
+    // Close-talk iPhone Continuity mic (⌘F5): Continuity Wi-Fi codec + AGC lowers CAM++ cosine
+    // similarity on short/casual speech (~0.26–0.43), while other voices / room noise remain <0.20.
+    static let iphoneShortSpeechCutoffMs = 1000
+    static let iphoneThresholdOffset: Float = 0.16
+    static let iphoneMinThreshold: Float = 0.26
+    static let iphoneShortThresholdOffset: Float = 0.10
+    static let iphoneMinShortThreshold: Float = 0.22
+    static let minVerifySamples = 4000 // 250 ms @ 16 kHz
+
+    /// Pure threshold resolver matching Jarvis (`voiceprint.json` 0.42 / 0.32 on Mac)
+    /// with a close-talk Continuity adjustment on handheld iPhone mic (`⌘F5`).
+    static func effectiveThreshold(
+        speechMs: Int,
+        micSource: MicSource = .standard,
+        baseThreshold: Float,
+        shortThreshold: Float
+    ) -> Float {
+        let effectiveShort = min(baseThreshold, shortThreshold)
+        switch micSource {
+        case .standard:
+            return (speechMs > 0 && speechMs < shortSpeechCutoffMs) ? effectiveShort : baseThreshold
+        case .iphone:
+            let iphoneBase = min(baseThreshold, max(iphoneMinThreshold, baseThreshold - iphoneThresholdOffset))
+            let iphoneShort = min(iphoneBase, max(iphoneMinShortThreshold, effectiveShort - iphoneShortThresholdOffset))
+            return (speechMs > 0 && speechMs < iphoneShortSpeechCutoffMs) ? iphoneShort : iphoneBase
+        }
+    }
+
+    /// Threshold for fast mid-utterance ducking probes (stage 1 at ~448 ms, stage 2 at ~896 ms).
+    static func earlyProbeThreshold(
+        stage: Int,
+        micSource: MicSource = .standard,
+        baseThreshold: Float
+    ) -> Float {
+        switch micSource {
+        case .standard:
+            return stage <= 1
+                ? min(baseThreshold, max(0.30, baseThreshold - 0.12))
+                : min(baseThreshold, max(0.34, baseThreshold - 0.08))
+        case .iphone:
+            let iphoneBase = effectiveThreshold(
+                speechMs: iphoneShortSpeechCutoffMs,
+                micSource: .iphone,
+                baseThreshold: baseThreshold,
+                shortThreshold: defaultShortThreshold
+            )
+            return stage <= 1
+                ? min(iphoneBase, max(0.20, iphoneBase - 0.06))
+                : min(iphoneBase, max(0.22, iphoneBase - 0.04))
+        }
+    }
+
+    /// Extract at most `maxLeadInChunks` of pre-onset audio plus the onset speech chunk from `preroll`,
+    /// stripping the rest of the 500 ms pre-roll silence/music so CAM++ only sees vocal timbre.
+    static func voicedLeadIn(from prerollChunks: [[Float]], maxLeadInChunks: Int = 1) -> [Float] {
+        guard !prerollChunks.isEmpty else { return [] }
+        let keepCount = max(1, maxLeadInChunks + 1)
+        let slice = prerollChunks.suffix(keepCount)
+        var out: [Float] = []
+        out.reserveCapacity(slice.reduce(0) { $0 + $1.count })
+        for chunk in slice {
+            out.append(contentsOf: chunk)
+        }
+        return out
+    }
 
     // Kaldi 80-dim Fbank constants (bit-identical to neon-jarvis & neondock-stt)
     private static let frameLen = 400
@@ -183,53 +249,85 @@ final class SpeakerVerifier: @unchecked Sendable {
 
     /// Verify 16 kHz mono Float32 speech samples against the enrolled voiceprint.
     /// Designed to run concurrently alongside Parakeet transcription (0 ms added latency).
-    func verify(_ samples: [Float], speechMs: Int, customThreshold: Float? = nil) async -> VerifyResult {
+    func verify(
+        _ samples: [Float],
+        speechMs: Int,
+        micSource: MicSource = .standard,
+        customThreshold: Float? = nil
+    ) async -> VerifyResult {
         await withCheckedContinuation { cont in
             queue.async {
                 if !self.loaded { self.loadModelLocked() }
                 self.reloadVoiceprintIfNeededLocked()
-                let enrolled = !self.cachedSamples.isEmpty
                 let baseThresh = customThreshold ?? self.cachedThreshold
-                let shortThresh = min(baseThresh, self.cachedShortThreshold)
-                let thresh = (speechMs > 0 && speechMs < 750) ? shortThresh : baseThresh
-
-                guard self.loaded, enrolled else {
-                    cont.resume(returning: VerifyResult(
-                        accepted: true,
-                        score: 1.0,
-                        threshold: thresh,
-                        enrolled: enrolled,
-                        modelReady: self.loaded
-                    ))
-                    return
-                }
-
-                // Very short blips (< 250ms) don't carry reliable vocal timbre; pass through
-                guard samples.count >= 4000, let emb = self.extractEmbeddingLocked(samples) else {
-                    cont.resume(returning: VerifyResult(
-                        accepted: true,
-                        score: 1.0,
-                        threshold: thresh,
-                        enrolled: enrolled,
-                        modelReady: self.loaded
-                    ))
-                    return
-                }
-
-                var best: Float = -1.0
-                for proto in self.cachedSamples {
-                    let sim = Self.cosineSimilarity(emb, proto)
-                    if sim > best { best = sim }
-                }
-                cont.resume(returning: VerifyResult(
-                    accepted: best >= thresh,
-                    score: best,
-                    threshold: thresh,
-                    enrolled: enrolled,
-                    modelReady: self.loaded
-                ))
+                let thresh = Self.effectiveThreshold(
+                    speechMs: speechMs,
+                    micSource: micSource,
+                    baseThreshold: baseThresh,
+                    shortThreshold: self.cachedShortThreshold
+                )
+                cont.resume(returning: self.verifyLocked(samples, threshold: thresh))
             }
         }
+    }
+
+    /// Fast mid-utterance probe for voice-verified music ducking.
+    func verifyEarlyProbe(
+        _ samples: [Float],
+        stage: Int,
+        micSource: MicSource = .standard,
+        customThreshold: Float? = nil
+    ) async -> VerifyResult {
+        await withCheckedContinuation { cont in
+            queue.async {
+                if !self.loaded { self.loadModelLocked() }
+                self.reloadVoiceprintIfNeededLocked()
+                let baseThresh = customThreshold ?? self.cachedThreshold
+                let thresh = Self.earlyProbeThreshold(
+                    stage: stage,
+                    micSource: micSource,
+                    baseThreshold: baseThresh
+                )
+                cont.resume(returning: self.verifyLocked(samples, threshold: thresh))
+            }
+        }
+    }
+
+    private func verifyLocked(_ samples: [Float], threshold: Float) -> VerifyResult {
+        let enrolled = !self.cachedSamples.isEmpty
+        guard self.loaded, enrolled else {
+            return VerifyResult(
+                accepted: true,
+                score: 1.0,
+                threshold: threshold,
+                enrolled: enrolled,
+                modelReady: self.loaded
+            )
+        }
+
+        // Very short blips (< 250 ms of voiced speech) don't carry reliable vocal timbre; pass through
+        guard samples.count >= Self.minVerifySamples, let emb = self.extractEmbeddingLocked(samples) else {
+            return VerifyResult(
+                accepted: true,
+                score: 1.0,
+                threshold: threshold,
+                enrolled: enrolled,
+                modelReady: self.loaded
+            )
+        }
+
+        var best: Float = -1.0
+        for proto in self.cachedSamples {
+            let sim = Self.cosineSimilarity(emb, proto)
+            if sim > best { best = sim }
+        }
+        return VerifyResult(
+            accepted: best >= threshold,
+            score: best,
+            threshold: threshold,
+            enrolled: enrolled,
+            modelReady: self.loaded
+        )
     }
 
     /// Enroll one sample directly into the shared voiceprint.json file.
@@ -275,6 +373,8 @@ final class SpeakerVerifier: @unchecked Sendable {
         guard let attrs = try? fm.attributesOfItem(atPath: voiceprintPath),
               let modDate = attrs[.modificationDate] as? Date else {
             cachedSamples = []
+            cachedThreshold = Self.defaultThreshold
+            cachedShortThreshold = Self.defaultShortThreshold
             cachedMtime = -1
             return
         }
@@ -286,10 +386,13 @@ final class SpeakerVerifier: @unchecked Sendable {
         }
         let valid = payload.samples.map(\.embedding).filter { $0.count >= 64 }
         cachedSamples = Array(valid.suffix(Self.maxSamples))
+        cachedThreshold = Self.defaultThreshold
+        cachedShortThreshold = Self.defaultShortThreshold
         if let t = payload.threshold, t > 0.1 && t < 0.95 { cachedThreshold = t }
         if let st = payload.shortThreshold, st > 0.1 && st < 0.95 { cachedShortThreshold = st }
         cachedMtime = mtime
-        Log.info("[VoiceLock] Loaded \(cachedSamples.count) voiceprint sample(s) from \(voiceprintPath)")
+        Log.info(String(format: "[VoiceLock] Loaded %d voiceprint sample(s) (threshold=%.2f, short=%.2f) from %@",
+                        cachedSamples.count, cachedThreshold, cachedShortThreshold, voiceprintPath))
     }
 
     private func saveSampleLocked(_ emb: [Float], source: String) {

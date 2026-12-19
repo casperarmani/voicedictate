@@ -18,9 +18,11 @@ final class DictationNotchHUD {
     private var isVisible = false
     private var isSpeaking = false
     private var isRejected = false
+    private var isIPhone = false
+    private var isFallbackNotice = false
     private var hideGeneration = 0
 
-    private static let visibleWidth: CGFloat = 110
+    private static let visibleWidth: CGFloat = 116
     private static let notchOverlap: CGFloat = 16
     private static let panelWidth: CGFloat = visibleWidth + notchOverlap
 
@@ -42,9 +44,15 @@ final class DictationNotchHUD {
         }
     }
 
-    func update(visible: Bool, speaking: Bool, rejected: Bool) {
+    func update(visible: Bool, speaking: Bool, rejected: Bool, isIPhone: Bool = false, fallbackNotice: Bool = false) {
         DispatchQueue.main.async { [weak self] in
-            self?.applyUpdate(visible: visible, speaking: speaking, rejected: rejected)
+            self?.applyUpdate(
+                visible: visible,
+                speaking: speaking,
+                rejected: rejected,
+                isIPhone: isIPhone,
+                fallbackNotice: fallbackNotice
+            )
         }
     }
 
@@ -55,15 +63,22 @@ final class DictationNotchHUD {
         panel?.orderOut(nil)
     }
 
-    private func applyUpdate(visible: Bool, speaking: Bool, rejected: Bool) {
+    private func applyUpdate(visible: Bool, speaking: Bool, rejected: Bool, isIPhone: Bool, fallbackNotice: Bool) {
         isSpeaking = speaking
         isRejected = rejected
+        self.isIPhone = isIPhone
+        self.isFallbackNotice = fallbackNotice
 
         if visible {
             hideGeneration &+= 1
             ensurePanel()
             reposition()
-            wingView?.updateState(speaking: speaking, rejected: rejected)
+            wingView?.updateState(
+                speaking: speaking,
+                rejected: rejected,
+                isIPhone: isIPhone,
+                fallbackNotice: fallbackNotice
+            )
             if !isVisible {
                 isVisible = true
                 panel?.orderFrontRegardless()
@@ -170,7 +185,11 @@ private final class LeftAsciiWingView: NSView {
 
     private var currentSpeaking = false
     private var currentRejected = false
+    private var currentIPhone = false
+    private var currentFallbackNotice = false
     private var visibleState = false
+    private var cachedVisibleWidth: CGFloat = 116
+    private var cachedHeight: CGFloat = 32
     private var cadenceTimer: Timer?
     private var cadenceTick = 0
 
@@ -180,6 +199,7 @@ private final class LeftAsciiWingView: NSView {
     private static let textInk = NSColor(srgbRed: 214/255, green: 210/255, blue: 226/255, alpha: 0.94)
     private static let mutedInk = NSColor(srgbRed: 126/255, green: 122/255, blue: 140/255, alpha: 0.90)
     private static let roseInk = NSColor(srgbRed: 224/255, green: 108/255, blue: 117/255, alpha: 1.0)
+    private static let skyInk = NSColor(srgbRed: 130/255, green: 196/255, blue: 235/255, alpha: 1.0)
     private static let amberInk = NSColor(srgbRed: 217/255, green: 164/255, blue: 91/255, alpha: 1.0)
 
     private static let speakFrames = ["⣀⣤⣀", "⣤⣶⣤", "⣶⣿⣶", "⣤⣿⣤", "⣀⣶⣀", "⣤⣀⣤"]
@@ -245,6 +265,8 @@ private final class LeftAsciiWingView: NSView {
         let w = size.width
         let h = size.height
         let visibleW = max(60, w - notchOverlap)
+        cachedVisibleWidth = visibleW
+        cachedHeight = h
         container.bounds = CGRect(x: 0, y: 0, width: w, height: h)
         container.position = CGPoint(x: w * 0.5, y: h * 0.5)
 
@@ -252,18 +274,34 @@ private final class LeftAsciiWingView: NSView {
         bgLayer.path = Self.leftWingFillPath(in: fullRect, radius: 10)
         rimLayer.path = Self.leftWingRimPath(in: fullRect, radius: 10, inset: 0.375)
 
-        let cy = h * 0.5
-        glyphLayer.frame = CGRect(x: 9, y: cy - 7.5, width: 14, height: 15)
-        textLayer.frame = CGRect(x: 25, y: cy - 7.0, width: 40, height: 14)
-        waveLayer.frame = CGRect(x: visibleW - 40, y: cy - 7.0, width: 34, height: 14)
+        layoutTextLayers()
 
         CATransaction.commit()
     }
 
-    func updateState(speaking: Bool, rejected: Bool) {
-        let changed = (speaking != currentSpeaking || rejected != currentRejected)
+    private func layoutTextLayers() {
+        let cy = cachedHeight * 0.5
+        let showingFallbackBanner = currentFallbackNotice && !currentRejected && !currentSpeaking && !currentIPhone
+        glyphLayer.frame = CGRect(x: 9, y: cy - 7.5, width: 14, height: 15)
+        if showingFallbackBanner {
+            textLayer.frame = CGRect(x: 24, y: cy - 7.0, width: max(48, cachedVisibleWidth - 30), height: 14)
+        } else {
+            textLayer.frame = CGRect(x: 24, y: cy - 7.0, width: 46, height: 14)
+        }
+        waveLayer.frame = CGRect(x: cachedVisibleWidth - 38, y: cy - 7.0, width: 32, height: 14)
+    }
+
+    func updateState(speaking: Bool, rejected: Bool, isIPhone: Bool, fallbackNotice: Bool) {
+        let changed = (
+            speaking != currentSpeaking
+            || rejected != currentRejected
+            || isIPhone != currentIPhone
+            || fallbackNotice != currentFallbackNotice
+        )
         currentSpeaking = speaking
         currentRejected = rejected
+        currentIPhone = isIPhone
+        currentFallbackNotice = fallbackNotice
         if changed {
             applyAppearance()
             syncCadenceTimer()
@@ -288,6 +326,7 @@ private final class LeftAsciiWingView: NSView {
     private func applyAppearance() {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        layoutTextLayers()
         if currentRejected {
             glyphLayer.string = "×"
             glyphLayer.foregroundColor = Self.amberInk.cgColor
@@ -296,14 +335,31 @@ private final class LeftAsciiWingView: NSView {
             waveLayer.string = "···"
             waveLayer.foregroundColor = Self.mutedInk.cgColor
             rimLayer.strokeColor = Self.amberInk.withAlphaComponent(0.35).cgColor
+        } else if currentFallbackNotice && !currentSpeaking && !currentIPhone {
+            glyphLayer.string = "↩"
+            glyphLayer.foregroundColor = Self.amberInk.cgColor
+            textLayer.string = "no iPhone"
+            textLayer.foregroundColor = Self.amberInk.cgColor
+            waveLayer.string = ""
+            waveLayer.foregroundColor = Self.mutedInk.cgColor
+            rimLayer.strokeColor = Self.amberInk.withAlphaComponent(0.35).cgColor
         } else if currentSpeaking {
+            let accent = currentIPhone ? Self.skyInk : Self.roseInk
             glyphLayer.string = "✦"
-            glyphLayer.foregroundColor = Self.roseInk.cgColor
-            textLayer.string = "mic"
+            glyphLayer.foregroundColor = accent.cgColor
+            textLayer.string = currentIPhone ? "iPhone" : "mic"
             textLayer.foregroundColor = Self.textInk.cgColor
             waveLayer.string = Self.speakFrames[cadenceTick % Self.speakFrames.count]
-            waveLayer.foregroundColor = Self.roseInk.cgColor
-            rimLayer.strokeColor = Self.roseInk.withAlphaComponent(0.38).cgColor
+            waveLayer.foregroundColor = accent.cgColor
+            rimLayer.strokeColor = accent.withAlphaComponent(0.38).cgColor
+        } else if currentIPhone {
+            glyphLayer.string = "·"
+            glyphLayer.foregroundColor = Self.skyInk.cgColor
+            textLayer.string = "iPhone"
+            textLayer.foregroundColor = Self.skyInk.withAlphaComponent(0.86).cgColor
+            waveLayer.string = "⣀⣀⣀"
+            waveLayer.foregroundColor = Self.mutedInk.withAlphaComponent(0.65).cgColor
+            rimLayer.strokeColor = Self.skyInk.withAlphaComponent(0.28).cgColor
         } else {
             glyphLayer.string = "·"
             glyphLayer.foregroundColor = Self.roseInk.cgColor

@@ -123,21 +123,108 @@ final class Paster {
 
 // MARK: - F5 / Dictation key
 
-/// Catches the MacBook's microphone (F5 / Dictation) key and swallows it so Apple
-/// Dictation doesn't open. The key arrives as keyDown/keyUp with keycode 176.
+enum MicKeyAction: Equatable, Sendable {
+    case standard  // Plain F5 / Dictation key (normal Mac/default mic)
+    case iphone    // ⌘F5 / ⌘+Dictation key (iPhone Continuity mic)
+}
+
+struct MicKeyDecision: Equatable, Sendable {
+    let swallow: Bool
+    let action: MicKeyAction?
+}
+
+/// Catches the MacBook's microphone (F5 / Dictation) key and `⌘F5` (both Dictation keycode 176
+/// and standard F5 keycode 96 when Command is held) at the HID event tap level so Apple Dictation
+/// and macOS VoiceOver (`⌘F5`) never see them.
+/// Plain standard F5 (keycode 96 without Command) is left completely untouched.
 /// The tap runs on its own thread so a busy main thread can never stall typing.
 final class MicKeyMonitor {
     static let dictationKeyCode: Int64 = 176
+    static let f5KeyCode: Int64 = Int64(kVK_F5)  // 96
+    private static let modifierMask: CGEventFlags = [.maskCommand, .maskAlternate, .maskControl, .maskShift]
 
-    var onPress: (() -> Void)?
+    var onPress: ((MicKeyAction) -> Void)?
     private let lock = NSLock()
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
     private var runLoop: CFRunLoop?
+    private var swallowedKeyCodes: Set<Int64> = []
 
     var isActive: Bool {
         lock.lock(); defer { lock.unlock() }
         return tap.map { CGEvent.tapIsEnabled(tap: $0) } ?? false
+    }
+
+    /// Pure classifier for keyDown/keyUp events so F5 vs `⌘F5` routing and balanced
+    /// swallowing (including releasing `⌘` before releasing F5) can be tested directly.
+    static func classify(
+        type: CGEventType,
+        keyCode: Int64,
+        flags: CGEventFlags,
+        isAutorepeat: Bool,
+        swallowedKeyCodes: inout Set<Int64>
+    ) -> MicKeyDecision {
+        guard type == .keyDown || type == .keyUp else {
+            return MicKeyDecision(swallow: false, action: nil)
+        }
+        let mods = flags.intersection(modifierMask)
+
+        switch keyCode {
+        case dictationKeyCode:
+            if mods == .maskCommand {
+                if type == .keyDown {
+                    swallowedKeyCodes.insert(keyCode)
+                    return MicKeyDecision(swallow: true, action: isAutorepeat ? nil : .iphone)
+                } else {
+                    swallowedKeyCodes.remove(keyCode)
+                    return MicKeyDecision(swallow: true, action: nil)
+                }
+            }
+            if !mods.contains(.maskCommand) {
+                if type == .keyDown {
+                    swallowedKeyCodes.remove(keyCode)
+                    return MicKeyDecision(swallow: true, action: isAutorepeat ? nil : .standard)
+                } else {
+                    swallowedKeyCodes.remove(keyCode)
+                    return MicKeyDecision(swallow: true, action: nil)
+                }
+            }
+            // Command + another modifier (e.g. ⌥⌘ + physical F5) — only swallow if it completes a
+            // previously swallowed keyDown; otherwise let macOS Accessibility Shortcuts pass through.
+            if type == .keyUp, swallowedKeyCodes.remove(keyCode) != nil {
+                return MicKeyDecision(swallow: true, action: nil)
+            }
+            if type == .keyDown, isAutorepeat, swallowedKeyCodes.contains(keyCode) {
+                return MicKeyDecision(swallow: true, action: nil)
+            }
+            return MicKeyDecision(swallow: false, action: nil)
+
+        case f5KeyCode:
+            if mods == .maskCommand {
+                if type == .keyDown {
+                    swallowedKeyCodes.insert(keyCode)
+                    return MicKeyDecision(swallow: true, action: isAutorepeat ? nil : .iphone)
+                } else {
+                    swallowedKeyCodes.remove(keyCode)
+                    return MicKeyDecision(swallow: true, action: nil)
+                }
+            }
+            if type == .keyUp, swallowedKeyCodes.remove(keyCode) != nil {
+                return MicKeyDecision(swallow: true, action: nil)
+            }
+            if type == .keyDown {
+                if isAutorepeat, swallowedKeyCodes.contains(keyCode) {
+                    return MicKeyDecision(swallow: true, action: nil)
+                }
+                if !isAutorepeat {
+                    swallowedKeyCodes.remove(keyCode)
+                }
+            }
+            return MicKeyDecision(swallow: false, action: nil)
+
+        default:
+            return MicKeyDecision(swallow: false, action: nil)
+        }
     }
 
     /// Creates the tap if it doesn't exist or has died (e.g. Accessibility was revoked and re-granted).
@@ -161,6 +248,7 @@ final class MicKeyMonitor {
             CGEvent.tapEnable(tap: tap, enable: true)
             self.lock.lock()
             self.tap = tap; self.source = source; self.runLoop = rl
+            self.swallowedKeyCodes.removeAll()
             self.lock.unlock()
             ok = true
             ready.signal()
@@ -170,7 +258,7 @@ final class MicKeyMonitor {
         thread.qualityOfService = .userInteractive
         thread.start()
         ready.wait()
-        if ok { Log.info("[Key] Listening for the F5 / Dictation key") }
+        if ok { Log.info("[Key] Listening for F5 / Dictation (Mac mic) and ⌘F5 (iPhone mic)") }
         return ok
     }
 
@@ -178,6 +266,7 @@ final class MicKeyMonitor {
         lock.lock()
         let (tap, source, rl) = (self.tap, self.source, self.runLoop)
         self.tap = nil; self.source = nil; self.runLoop = nil
+        self.swallowedKeyCodes.removeAll()
         lock.unlock()
         if let tap { CGEvent.tapEnable(tap: tap, enable: false); CFMachPortInvalidate(tap) }
         if let rl {
@@ -188,18 +277,28 @@ final class MicKeyMonitor {
 
     fileprivate func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            lock.lock(); let tap = self.tap; lock.unlock()
+            lock.lock()
+            let tap = self.tap
+            self.swallowedKeyCodes.removeAll()
+            lock.unlock()
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             return Unmanaged.passUnretained(event)
         }
-        guard type == .keyDown || type == .keyUp,
-              event.getIntegerValueField(.keyboardEventKeycode) == Self.dictationKeyCode else {
-            return Unmanaged.passUnretained(event)
+        let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
+        let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+        let decision: MicKeyDecision = lock.withLock {
+            Self.classify(
+                type: type,
+                keyCode: keyCode,
+                flags: event.flags,
+                isAutorepeat: isRepeat,
+                swallowedKeyCodes: &swallowedKeyCodes
+            )
         }
-        if type == .keyDown && event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
-            DispatchQueue.main.async { self.onPress?() }
+        if let action = decision.action {
+            DispatchQueue.main.async { self.onPress?(action) }
         }
-        return nil  // swallow down, repeats and up so Dictation / Siri never see it
+        return decision.swallow ? nil : Unmanaged.passUnretained(event)
     }
 }
 

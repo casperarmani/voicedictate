@@ -461,6 +461,7 @@ final class Resampler {
                                           channels: 1, interleaved: false)!
 
     func to16k(_ samples: [Float], rate: Double) -> [Float] {
+        if samples.isEmpty { return [] }
         if rate == 16000 { return samples }
         if inFormat?.sampleRate != rate {
             inFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, channels: 1, interleaved: false)

@@ -27,6 +27,9 @@ final class DictationEngine {
     static let staleTranscriptSec = 10.0        // give up on an utterance with no transcript
     static let staleReplaySec = 20.0            // don't replay speech older than this after an outage
     static let maxUtteranceSec = 28.0           // cap utterance length so noisy rooms can never freeze VAD
+    static let silentStuckRMSThreshold: Float = 0.004  // ~-48 dB room silence floor for wedged-VAD detection
+    static let silentStuckMaxScore: Float = 0.75       // wedged Silero LSTM sticks at ~0.51
+    static let silentStuckMaxChunks = 78               // ~2.5 s at 32 ms/chunk
     static let stopFlushFreshnessSec = 1.8      // only commit in-progress speech on pause if recently active
     static let backoffInitial = 0.5
     static let backoffMax = 8.0                 // stays well inside staleReplaySec
@@ -51,7 +54,7 @@ final class DictationEngine {
 
     private var settings: DictationSettings
     private var apiKey: String
-    private let vad: SileroVAD
+    private let vad: VoiceActivityDetector
     private let resampler = Resampler()
     private let capture = AudioCapture()
     let local = LocalTranscriber()
@@ -66,6 +69,8 @@ final class DictationEngine {
     private var inSpeech = false
     private var speechChunks = 0
     private var silenceChunks = 0
+    private var silentStuckChunks = 0
+    private var loudSpeechChunks = 0
     private var lastSpeechAt = 0.0
     private var stoppedAt = 0.0
 
@@ -77,6 +82,7 @@ final class DictationEngine {
     private var receivedAudioInCurrentCapture = false
     private var lastAudioAt = 0.0
     private var lastBadAudioWarn = -Double.infinity
+    private var lastClipAudioWarn = -Double.infinity
     private let beatLock = NSLock()
     private var lastBeat = now()                // updated by tick(); guarded by beatLock
     private var watchdog: DispatchSourceTimer?
@@ -130,7 +136,7 @@ final class DictationEngine {
     private var timer: DispatchSourceTimer?
     private var lastStatus: EngineStatus = .stopped
 
-    init(apiKey: String, settings: DictationSettings, vad: SileroVAD) {
+    init(apiKey: String, settings: DictationSettings, vad: VoiceActivityDetector) {
         self.apiKey = apiKey
         self.settings = settings
         self.vad = vad
@@ -174,6 +180,11 @@ final class DictationEngine {
 
     /// For tests: feed audio yourself instead of using the microphone.
     func disableMicrophone() { queue.sync { captureEnabled = false } }
+
+    /// For tests: inspect endpointer state synchronously after `feed(_:rate:)`.
+    var debugInSpeech: Bool { queue.sync { inSpeech } }
+    var debugPendingCount: Int { queue.sync { pending.count } }
+    func flushQueueForTesting() { queue.sync {} }
 
     // MARK: - Public controls (thread-safe)
 
@@ -266,6 +277,8 @@ final class DictationEngine {
         fatal = false
         residual.removeAll()
         preroll.removeAll()
+        silentStuckChunks = 0
+        loudSpeechChunks = 0
         resampler.reset()
         vad.reset()   // a bad state in the speech detector must not survive pause/resume
         // Drop any stale pre-pause pending utterances so toggling off->on NEVER pastes old text.
@@ -326,16 +339,7 @@ final class DictationEngine {
                 endUtterance()
             } else {
                 // Discard stale stuck buffer instead of pasting ancient noise on toggle-off
-                Log.info("[VAD] Discarded stale speech buffer on pause")
-                let wasVerified = currentUtteranceVerified
-                currentUtteranceVerified = false
-                inSpeech = false
-                current = nil
-                silenceChunks = 0
-                main {
-                    self.onSpeaking?(false)
-                    if wasVerified { self.onVerifiedSpeaking?(false) }
-                }
+                discardCurrentUtterance(logMessage: "[VAD] Discarded stale speech buffer on pause")
             }
         }
         Log.info("Paused listening")
@@ -349,6 +353,9 @@ final class DictationEngine {
         Log.info("[Audio] Restarting microphone (\(reason))")
         if inSpeech { endUtterance() }
         residual.removeAll()
+        preroll.removeAll()
+        silentStuckChunks = 0
+        loudSpeechChunks = 0
         resampler.reset()
         vad.reset()
         receivedAudioInCurrentCapture = false
@@ -384,18 +391,40 @@ final class DictationEngine {
     // MARK: - Audio -> VAD -> utterances
 
     private func ingest(_ samples: [Float], rate: Double) {
-        guard listening else { return }
+        guard listening, !samples.isEmpty else { return }
         receivedAudioInCurrentCapture = true
         lastAudioAt = now()
-        var samples = samples
-        if samples.contains(where: { !$0.isFinite }) {
-            if now() - lastBadAudioWarn > 10 {
-                lastBadAudioWarn = now()
-                Log.warn("[Audio] Microphone sent invalid samples; replacing them with silence")
+
+        var hadNonFinite = false
+        var maxAbs: Float = 0
+        var sanitized = [Float](repeating: 0, count: samples.count)
+        for i in 0..<samples.count {
+            let v = samples[i]
+            if !v.isFinite {
+                hadNonFinite = true
+                sanitized[i] = 0
+            } else {
+                let a = abs(v)
+                if a > maxAbs { maxAbs = a }
+                sanitized[i] = min(1.0, max(-1.0, v))
             }
-            samples = samples.map { $0.isFinite ? $0 : 0 }
         }
-        residual += resampler.to16k(samples, rate: rate)
+        if hadNonFinite && now() - lastBadAudioWarn > 10 {
+            lastBadAudioWarn = now()
+            Log.warn("[Audio] Microphone sent invalid samples; replacing them with silence")
+        }
+        if maxAbs > 2.0 && now() - lastClipAudioWarn > 10 {
+            lastClipAudioWarn = now()
+            let peakDb = 20.0 * log10(Double(maxAbs))
+            Log.warn(String(format: "[Audio] Clamped extreme microphone spike (peak %.0f dB) to [-1, 1]", peakDb))
+        }
+
+        // FIR resamplers can overshoot 1.0 even on clamped input; sanitize & clamp 16 kHz output too.
+        var resampled = resampler.to16k(sanitized, rate: rate)
+        for i in 0..<resampled.count {
+            resampled[i] = SileroVAD.sanitizeSample(resampled[i])
+        }
+        residual += resampled
         let n = SileroVAD.chunkSamples
         var offset = 0
         while residual.count - offset >= n {
@@ -411,15 +440,26 @@ final class DictationEngine {
             // Once the detector's memory holds NaN it reports "no speech" forever.
             Log.warn("[VAD] Invalid speech score (\(p)); resetting the speech detector")
             vad.reset()
+            silentStuckChunks = 0
+            loudSpeechChunks = 0
             if inSpeech { endUtterance() }
             return
         }
-        for v in chunk { winSumSq += Double(v * v); winPeak = max(winPeak, abs(v)) }
+        var chunkSumSq = 0.0
+        for v in chunk {
+            let d = Double(v)
+            chunkSumSq += d * d
+            winPeak = max(winPeak, abs(v))
+        }
+        winSumSq += chunkSumSq
         winSamples += chunk.count
         winMaxScore = max(winMaxScore, p)
+        let chunkRMS = Float((chunkSumSq / Double(chunk.count)).squareRoot())
         let pcm = Self.pcm24k(chunk)
         let chunkMs = 32
         if !inSpeech {
+            silentStuckChunks = 0
+            loudSpeechChunks = 0
             preroll.append((pcm, Array(chunk)))
             let maxPre = max(1, settings.prefixMs / chunkMs)
             if preroll.count > maxPre { preroll.removeFirst(preroll.count - maxPre) }
@@ -427,6 +467,13 @@ final class DictationEngine {
                 inSpeech = true
                 speechChunks = 1
                 silenceChunks = 0
+                if chunkRMS < Self.silentStuckRMSThreshold && p < Self.silentStuckMaxScore {
+                    silentStuckChunks = 1
+                    loudSpeechChunks = 0
+                } else {
+                    silentStuckChunks = 0
+                    loudSpeechChunks = chunkRMS >= Self.silentStuckRMSThreshold ? 1 : 0
+                }
                 currentUtteranceVerified = false
                 earlyVerifyStage = 0
                 let u = Utterance(seq: nextSeq, micSource: capture.activeMicInfo.actual)
@@ -455,7 +502,15 @@ final class DictationEngine {
         if p >= settings.vadThreshold - 0.15 {
             silenceChunks = 0
             speechChunks += 1
-            lastSpeechAt = now()
+            if chunkRMS < Self.silentStuckRMSThreshold && p < Self.silentStuckMaxScore {
+                silentStuckChunks += 1
+            } else {
+                silentStuckChunks = 0
+                if chunkRMS >= Self.silentStuckRMSThreshold {
+                    loudSpeechChunks += 1
+                }
+                lastSpeechAt = now()
+            }
             current?.voicedSamples.append(contentsOf: chunk)
             // Pure-speech mid-utterance CAM++ probes (using `voicedSamples`, already stripped of
             // 500 ms pre-roll & pauses). Stage 1 at 448 ms (14 chunks), Stage 2 at 896 ms (28 chunks).
@@ -486,25 +541,65 @@ final class DictationEngine {
             }
         } else {
             silenceChunks += 1
+            silentStuckChunks = 0
         }
-        if silenceChunks * chunkMs >= settings.silenceMs {
+
+        if silentStuckChunks >= Self.silentStuckMaxChunks {
+            let hadRealSpeech = loudSpeechChunks > 0 && loudSpeechChunks * chunkMs >= settings.minSpeechMs
+            Log.warn(String(format: "[VAD] Speech detector stuck during silence (p=%.2f, rms=%.5f for %.1fs); resetting VAD",
+                            p, chunkRMS, Double(silentStuckChunks * chunkMs) / 1000.0))
+            vad.reset()
+            if hadRealSpeech {
+                endUtterance()
+            } else {
+                discardCurrentUtterance()
+            }
+        } else if silenceChunks * chunkMs >= settings.silenceMs {
             endUtterance()
         } else if let u = current, u.samples.count >= Int(Self.maxUtteranceSec * 16000) {
             Log.info("[VAD] Reached \(Int(Self.maxUtteranceSec))s utterance cap; splitting cleanly")
             endUtterance()
+            vad.reset()
+        }
+    }
+
+    private func discardCurrentUtterance(logMessage: String? = nil) {
+        if let logMessage { Log.info(logMessage) }
+        let wasVerified = currentUtteranceVerified
+        currentUtteranceVerified = false
+        earlyVerifyStage = 0
+        inSpeech = false
+        current = nil
+        speechChunks = 0
+        silenceChunks = 0
+        silentStuckChunks = 0
+        loudSpeechChunks = 0
+        if connReady && !useLocal { conn?.send(["type": "input_audio_buffer.clear"]) }
+        main {
+            self.onSpeaking?(false)
+            if wasVerified { self.onVerifiedSpeaking?(false) }
         }
     }
 
     /// Speech ended (or capture stopped): commit or discard the current utterance.
     private func endUtterance() {
-        guard let u = current else { inSpeech = false; return }
+        guard let u = current else {
+            inSpeech = false
+            silentStuckChunks = 0
+            loudSpeechChunks = 0
+            return
+        }
         let wasVerified = currentUtteranceVerified
         currentUtteranceVerified = false
+        earlyVerifyStage = 0
         inSpeech = false
         current = nil
         let speechMs = speechChunks * 32
         u.speechMs = speechMs
+        speechChunks = 0
         silenceChunks = 0
+        silentStuckChunks = 0
+        loudSpeechChunks = 0
         main {
             self.onSpeaking?(false)
             if wasVerified { self.onVerifiedSpeaking?(false) }

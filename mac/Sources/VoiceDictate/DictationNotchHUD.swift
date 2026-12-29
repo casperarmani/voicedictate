@@ -81,7 +81,7 @@ final class DictationNotchHUD {
             )
             if !isVisible {
                 isVisible = true
-                panel?.orderFrontRegardless()
+                panel?.orderFront(nil)
                 wingView?.setVisible(true, animated: true)
             }
         } else if isVisible {

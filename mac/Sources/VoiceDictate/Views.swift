@@ -1,22 +1,30 @@
+import AppKit
 import ServiceManagement
 import SwiftUI
 
+private final class VoiceDictateAppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)
+    }
+}
+
 struct VoiceDictateApp: App {
+    @NSApplicationDelegateAdaptor(VoiceDictateAppDelegate.self) private var appDelegate
     @StateObject private var state = AppState()
 
     var body: some Scene {
+        MenuBarExtra {
+            MenuContent().environmentObject(state)
+        } label: {
+            Image(systemName: state.wantsListening ? "mic.fill" : "mic.slash")
+        }
+
         Window("Voice Dictate", id: "main") {
             MainView()
                 .environmentObject(state)
                 .frame(minWidth: 460, minHeight: 560)
         }
         .windowResizability(.contentMinSize)
-
-        MenuBarExtra {
-            MenuContent().environmentObject(state)
-        } label: {
-            Image(systemName: state.wantsListening ? "mic.fill" : "mic.slash")
-        }
     }
 }
 
